@@ -297,9 +297,10 @@ function collectKnownMembers(sessionKey, config = null, currentSender = null, li
     const clean = String(name ?? '').trim();
     if (clean && !(isPrivateSession && GENERIC_PRIVATE_NAMES.has(clean))) {
       rec.names.add(clean);
-      if (priority >= rec.priority || !rec.primaryName) {
+      const effPriority = clean === id ? 0 : priority;
+      if (effPriority >= rec.priority || !rec.primaryName) {
         rec.primaryName = clean;
-        rec.priority = priority;
+        rec.priority = effPriority;
       }
     }
   };
