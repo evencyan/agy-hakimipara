@@ -664,10 +664,41 @@ function calcLevelBonus(lv) {
   };
 }
 
+const BADGES = Object.freeze({
+  hell_slayer: '地狱踢馆王',
+  overkill_master: '超醉终结者',
+  iron_stomach: '铁胃硬汉',
+  sweet_kiss: '善意之吻',
+  clutch_survivor: '命悬一线',
+});
+
+function profileBadges(profile) {
+  if (!Array.isArray(profile.badges)) return [];
+  return [...new Set(profile.badges.filter((code) => typeof code === 'string' && Object.hasOwn(BADGES, code)))];
+}
+
 function getProfile(store, player) {
   const profile = store.profiles[player.key] ??= { exp: 0, wins: 0, losses: 0 };
   profile.name = player.name;
+  profile.badges = profileBadges(profile);
   return profile;
+}
+
+function unlockBadge(store, match, idx, code) {
+  const player = match.players[idx];
+  if (player.bot) return;
+  const { badges } = getProfile(store, player);
+  if (badges.includes(code)) return;
+  badges.push(code);
+  // 若这一步直接终局，随裁决保存尚未返回的单杯提示，重放时无需再次授予。
+  (match.badgeNotices ??= []).push({ idx, code });
+}
+
+function appendBadgeNotices(match, lines) {
+  for (const { idx, code } of match.badgeNotices ?? []) {
+    lines.push(`🏅 解锁酒馆记录 · [${match.players[idx].name}] 获得「${BADGES[code]}」`);
+  }
+  delete match.badgeNotices;
 }
 
 function addExp(store, player, amount, lines) {
@@ -833,6 +864,7 @@ function startGame(store, match, config, lines) {
   match.status = 'playing';
   match.round = 0;
   match.firstIdx = 0;
+  match.clutchPlayers = [];
   match.activeTwist = '';
   match.maxHandSize = config.maxHandSize;
   match.overkillStakeMultiplier = Number(config.overkillStakeMultiplier);
@@ -870,6 +902,8 @@ function checkOut(match, idx, lines) {
   if (player.drunk < player.maxDrunk) return null;
   if (match.activeTwist === 'final_call' && player.drunk < player.maxDrunk + 10) {
     player.drunk = Math.max(0, player.maxDrunk - 4);
+    const survivors = match.clutchPlayers ??= [];
+    if (!player.bot && !survivors.includes(idx)) survivors.push(idx);
     lines.push(`${player.name} 硬撑没吐！醉度退回 ${player.drunk}`);
     return null;
   }
@@ -886,7 +920,9 @@ function drink(store, match, idx, pos, lines) {
   player.drunk = Math.max(0, player.drunk + degree);
   lines.push(`${player.name} 喝下 ${pos + 1} 号${DRINKS[cup.code].name}（${signed(degree)}），醉度 ${player.drunk}/${player.maxDrunk}`);
   addExp(store, player, degree, lines);
-  return checkOut(match, idx, lines);
+  const out = checkOut(match, idx, lines);
+  if (degree >= 18 && out === null) unlockBadge(store, match, idx, 'iron_stomach');
+  return out;
 }
 
 function endNormalRound(store, match, lines) {
@@ -933,7 +969,7 @@ function cardError(match, player, code, positions) {
   if (player.drunk < req) return `「${card.name}」需要醉度 ≥ ${req}，你现在是 ${player.drunk}`;
   if (card.full && !fullTable(match)) return `「${card.name}」只能在满 3 杯时使用`;
   if (positions.length !== card.targets || positions.some((i) => !Number.isInteger(i) || i < 0 || i > 2)) {
-    return `用法「${[card.cmd, ...['1', '2'].slice(0, card.targets)].join(' ')}」，杯号只能选 1~3`;
+    return `用法「${cardUsage(card)}」，杯号只能选 1~3`;
   }
   if (new Set(positions).size !== positions.length) return '双饮要选两个不同的杯子';
   if (positions.some((i) => !available(match.cups[i]))) return '这杯已经喝掉或砸碎了';
@@ -988,6 +1024,7 @@ function playCard(store, match, code, positions, lines) {
       return drink(store, match, target, first, lines) ?? drink(store, match, target, second, lines);
     }
     case 'pukey_kiss':
+      if (effectiveDeg(match, cup) < 0) unlockBadge(store, match, idx, 'sweet_kiss');
       return drink(store, match, other, a, lines);
   }
   return null;
@@ -1033,7 +1070,9 @@ function planBot({ pool, cups, activeTwist, difficulty, self, rival }, allowCard
     const kill = rival.drunk + high.value >= rival.maxDrunk + (activeTwist === 'final_call' ? 10 : 0);
     if (can('pukey_kiss') && high.value > 0 && (kill || high.value >= 6 || margin <= 6)) return cast('pukey_kiss', high);
     if (options.length === 3 && can('chaos_bell') && margin > 6) return cast('chaos_bell');
-    if (options.length === 3 && can('double_drink') && high.revealed && high.value >= 6 && (ordered[0].value + ordered[1].value) < margin) {
+    // 偶数轮先手刚发杯时必为全暗桌，沿用公开成分池的期望值和安全余量。
+    if (options.length === 3 && can('double_drink') && (high.revealed || hidden.length === 3)
+        && high.value >= 6 && ordered[0].value + ordered[1].value < margin) {
       return { code: 'double_drink', positions: [ordered[0].pos, ordered[1].pos] };
     }
   }
@@ -1226,8 +1265,15 @@ function finalizePendingVerdict(store, sessionKey, match, lines = [], committed 
       if (overkill) stats.overkills = (stats.overkills || 0) + 1;
       lines.push(`${player.name} 胜利经验 +${bonus}${overkill ? '（含超醉 +15）' : ''}`);
       addExp(store, player, bonus, lines);
+      // 以最终裁决为准，胜局记录和胜场、奖励同一次写盘。
+      if (match.mode === 'pve' && match.difficulty === '地狱' && !resolved.timeoutHalf) {
+        unlockBadge(store, match, winnerIdx, 'hell_slayer');
+      }
+      if (overkill) unlockBadge(store, match, winnerIdx, 'overkill_master');
+      if (match.clutchPlayers?.includes(winnerIdx)) unlockBadge(store, match, winnerIdx, 'clutch_survivor');
     }
   }
+  appendBadgeNotices(match, lines);
   // 战绩、胜利奖励、独立积分与移除活跃局一次提交。写失败时仍能从原裁决重放。
   removeMatch(store, sessionKey);
   const summary = `酒鬼酒诡 · ${winner.name} 战胜 ${loser.name}（${title}）`;
@@ -1331,7 +1377,7 @@ function cleanupStaleMatch(store, sessionKey, match) {
   if (Date.now() < deadline(match)) return null;
   if (match.status === 'waiting') {
     removeMatch(store, sessionKey);
-    return { block: true, reply: '拼酒邀请超过 60 秒无人应战，已自动取消' };
+    return { block: true, reply: '拼酒邀请超过 60 秒无人接战，已自动取消' };
   }
   const loser = match.players[match.turnIdx];
   return finishMatch(store, sessionKey, match, match.turnIdx, [],
@@ -1438,7 +1484,7 @@ function battleView(match) {
   const moves = [canReroll && '换酒', !match.twistChanged && current.chips > 0 && '换规',
     playable && '出牌', formatCupChoices(availPositions)].filter(Boolean);
   return {
-    round: match.round, modeLabel: describeMode(match), turnIdx: match.turnIdx,
+    round: match.round, modeLabel: describeMode(match), firstIdx: match.firstIdx, turnIdx: match.turnIdx,
     twist: TWISTS[match.activeTwist] || null, untilTwist: 3 - (match.round - 1) % 3,
     players: match.players.map((p) => ({
       name: p.name, lv: p.lv, title: p.bot ? '酒馆老板娘' : titleOf(p.lv),
@@ -1453,9 +1499,10 @@ function battleView(match) {
 function formatStatusPanel(view) {
   const twist = view.twist ? `${view.twist.name} · ${view.twist.help}` : `常规酒局 · 距异变还差 ${view.untilTwist} 轮`;
   const lines = [`酒鬼酒诡 · 第 ${view.round} 轮 · ${view.modeLabel}`, twist];
-  for (const p of view.players) {
+  for (const [idx, p] of view.players.entries()) {
     const hand = p.hand.map((c) => `${c.name}(${c.req})`).join(' ') || '无牌';
-    lines.push(`[${p.name}] LV.${p.lv} ${p.title} · ${p.drunk}/${p.maxDrunk} · 筹×${p.chips} · ${hand}`);
+    const first = idx === view.firstIdx ? ' [先]' : '';
+    lines.push(`[${p.name}]${first} LV.${p.lv} ${p.title} · ${p.drunk}/${p.maxDrunk} · 筹×${p.chips} · ${hand}`);
   }
   lines.push(view.cups.map((c) => {
     const label = c.used ? '已饮' : c.broken ? '已碎' : c.revealed ? `${c.name}(${signed(c.degree)})` : '?';
@@ -1719,15 +1766,39 @@ function rules(config) {
     '先出牌再喝 1~3。双方各喝一杯即换轮，终结牌直接换轮。酒量达到上限会吐魂，上限再加 10 是超醉线。',
     '每轮各摸一张牌。查验、祝福、天狱会锁定酒杯。第 4、7、10…轮更换场规。',
     `单步 ${config.turnTimeoutSec} 秒，超时判负折半。弃杯认输，双人可在 30 秒内相互同意散桌。`,
+    '局内发「卡牌」速查自己的手牌和解锁条件，不重置倒计时。',
     '酒诡卡牌 / 酒诡场规 / 酒局 / 催酒 / 酒诡榜 / 我的酒量',
   ].join('\n');
+}
+
+function cardUsage(card) {
+  return [card.cmd, ...['1', '2'].slice(0, card.targets)].join(' ');
+}
+
+function cardEffect(card) {
+  return card.ends ? `${card.help}，结束本轮` : card.help;
+}
+
+function handGuide(match, player) {
+  if (!player.hand.length) return '你当前没有手牌，本轮结束后会自动摸 1 张（看全部卡牌发「酒诡卡牌」）';
+  const counts = new Map();
+  for (const code of player.hand) counts.set(code, (counts.get(code) || 0) + 1);
+  const fog = match.activeTwist === 'brain_fog' ? ' · 酒精脑雾（门槛已加 5）' : '';
+  const lines = [`[${player.name}] 的手牌 · 当前醉度 ${player.drunk}${fog}`];
+  for (const [code, count] of counts) {
+    const card = CARDS[code];
+    const req = effectiveReq(match, code);
+    const state = player.drunk >= req ? '✅已解锁' : `🔒还差 ${req - player.drunk} 醉度`;
+    const usage = card.targets ? ` · ${cardUsage(card)}` : '';
+    lines.push(`${card.cmd} ×${count}${usage} · 门槛 ${req} · ${state} · ${cardEffect(card)}`);
+  }
+  return lines.join('\n');
 }
 
 function cardGuide() {
   return ['酒诡卡牌 · 括号内为基础醉度门槛，酒精脑雾时 +5',
     ...Object.values(CARDS).map((c) => {
-      const usage = [c.cmd, ...['1', '2'].slice(0, c.targets)].join(' ');
-      return `${usage}（${c.req}）${c.name !== c.cmd ? c.name + ' · ' : ''}${c.help}${c.ends ? '，结束本轮' : ''}`;
+      return `${cardUsage(c)}（${c.req}）${c.name !== c.cmd ? c.name + ' · ' : ''}${cardEffect(c)}`;
     }),
   ].join('\n');
 }
@@ -1743,15 +1814,21 @@ function board(store, sessionKey) {
 function myLevel(store, sessionKey, userId, config) {
   const key = resolveCanonicalUserKey(sessionKey, userId, config);
   const p = store.profiles[key] ?? {};
+  const badges = profileBadges(p);
   const lv = levelOf(p.exp);
   const bonus = calcLevelBonus(lv);
   const next = lv < 20 ? `距离下一级还差 ${expForLevel(lv + 1) - (p.exp || 0)} EXP` : '酒量满级';
   const points = store.stats[sessionKey]?.[userId]?.points ?? DEFAULT_STANDALONE_POINTS;
-  return [
+  const lines = [
     `LV.${lv} ${titleOf(lv)} · ${p.exp || 0} EXP · ${next}`,
     `${p.wins || 0}胜 ${p.losses || 0}负 · 本群酒馆积分 ${points}`,
     `踢馆酒量 +${bonus.maxDrunkBonus} · 筹码 +${bonus.chipsBonus} · 起手 ${Math.min(config.maxHandSize, bonus.startHandCount)} 张`,
-  ].join('\n');
+  ];
+  if (badges.length) {
+    const names = badges.map((code) => BADGES[code]).join(' · ');
+    lines.push(`🏅 酒馆记录（${badges.length}/${Object.keys(BADGES).length}） ${names}`);
+  }
+  return lines.join('\n');
 }
 
 function act(store, sessionKey, match, command, args, config, log) {
@@ -1775,23 +1852,23 @@ function act(store, sessionKey, match, command, args, config, log) {
     if (out === null && CARDS[code].ends) out = advanceRound(store, match, lines);
   }
   if (out !== null) return finishMatch(store, sessionKey, match, out, lines, `${match.players[out].name} 爆表吐魂`);
+  appendBadgeNotices(match, lines);
   persistTurn(store, sessionKey, match, config, log);
   return showTable(sessionKey, match, config, lines);
 }
 
 const EXACT_COMMANDS = new Set([
   '接战', '拒绝', '应战', '拒战', '取消拼酒', '同意散桌', '换酒', '换规', '酒诡规则', '酒诡卡牌', '酒诡场规',
-  '酒局', '催酒', '弃杯', '酒诡榜', '我的酒量', '终止拼酒',
+  '卡牌', '酒局', '催酒', '弃杯', '酒诡榜', '我的酒量', '终止拼酒',
 ]);
 
 function splitCommandAndArgs(clean) {
-  const parts = clean.split(/\s+/);
-  if (parts.length >= 2 || EXACT_COMMANDS.has(clean)) return [parts[0], parts.slice(1)];
   const compactSingle = /^(喝|查验|突破|祝福|天狱|吻)([123])$/.exec(clean);
   if (compactSingle) return [compactSingle[1], [compactSingle[2]]];
   const compactDouble = /^(双饮)([123])\s*([123])$/.exec(clean);
   if (compactDouble) return [compactDouble[1], [compactDouble[2], compactDouble[3]]];
-  return [parts[0], parts.slice(1)];
+  const [command, ...args] = clean.split(/\s+/);
+  return [command, args];
 }
 
 async function handleMessage(ctx) {
@@ -1814,13 +1891,19 @@ async function handleMessage(ctx) {
   if (clean === '酒诡榜') return reply(board(store, sessionKey));
   if (clean === '我的酒量') return reply(myLevel(store, sessionKey, userId, config));
   const match = store.active[sessionKey];
+  // 通用短指令先判归属，旁观者和其他插件的消息不能触发过期清理或补结算。
+  const idx = match?.players?.findIndex((p) => !p.bot && p.id === userId) ?? -1;
+  if (clean === '卡牌') {
+    if (match?.status !== 'playing' || idx < 0 || Date.now() >= deadline(match)) return pass();
+    return reply(handGuide(match, match.players[idx]));
+  }
+  if ((clean === '接战' || clean === '拒绝') && (match?.status !== 'waiting' || idx !== 1)) return pass();
   if (match) {
     const stale = cleanupStaleMatch(store, sessionKey, match);
     if (stale) return stale;
   }
   if (opening) return challenge(ctx, clean, store, config, members);
   if (!match) return ['酒局', '终止拼酒'].includes(clean) ? reply('本群暂无酒局，发「拼酒」可以开桌') : pass();
-  const idx = match.players.findIndex((p) => !p.bot && p.id === userId);
   if (clean === '终止拼酒') {
     if (!isOwner && !isGroupAdminMember(members, userId)) return reply('只有机器人主人、群主或群管理员可以终止拼酒');
     removeMatch(store, sessionKey);
@@ -1836,11 +1919,7 @@ async function handleMessage(ctx) {
     const isAccept = clean === '接战' || clean === '应战';
     const isDecline = clean === '拒绝' || clean === '拒战';
     if (!isAccept && !isDecline) return pass();
-    if (idx !== 1) {
-      // 避免误拦同群其他人的恶魔轮盘「接战/拒绝」
-      if (clean === '接战' || clean === '拒绝') return pass();
-      return reply('仅被邀请的群友可以接战或拒绝');
-    }
+    if (idx !== 1) return reply('仅被邀请的群友可以接战或拒绝');
     if (isDecline) {
       removeMatch(store, sessionKey);
       return reply('已拒绝拼酒，酒桌收起了');
@@ -1869,7 +1948,6 @@ async function handleMessage(ctx) {
     saveStore(store);
     return reply(`请 [${match.players[1 - idx].name}] 在 30 秒内回复「同意散桌」，不重置行动计时`);
   }
-  if (clean === '接战' || clean === '拒绝') return pass();
   if (clean === '应战' || clean === '拒战') return reply('酒局已经开始');
   if (idx !== match.turnIdx) return reply(`现在轮到 [${current.name}] 行动`);
   return act(store, sessionKey, match, command, args, config, log);
@@ -1923,7 +2001,7 @@ export default {
     { cmd: '拼酒', usage: '拼酒 / 拼酒 狂饮 [赌注] / 拼酒 @某人 [赌注]', desc: '单人向酒馆老板娘（0-Token 本地 AI）发起 PvE 拼酒，或 @群友发起 PvP 拼酒对决', scope: 'group' },
     { cmd: '接战 / 拒绝 / 取消拼酒', usage: '接战 / 拒绝 / 取消拼酒（局内可双方「同意散桌」）', desc: '接受、拒绝或撤回 PvP 拼酒邀请，局内协商平局散桌', scope: 'group' },
     { cmd: '喝 1~3 / 换酒 / 换规', usage: '喝 1 | 喝 2 | 喝 3 / 换酒 / 换规', desc: '轮到你时选杯干杯，或消耗筹码重随酒单/重随当前酒馆异变场规（每轮首次换酒免费）', scope: 'group' },
-    { cmd: '使用酒诡卡', usage: '查验 1 / 醒酒 / 双饮 1 2 / 突破 1 / 祝福 1 / 天狱 1 / 混乱 / 吻 1', desc: '满足醉酒度门槛即可打出酒诡卡干预酒局，越醉越强', scope: 'group' },
+    { cmd: '使用酒诡卡', usage: '卡牌 / 查验 1 / 醒酒 / 双饮 1 2 / 突破 1 / 祝福 1 / 天狱 1 / 混乱 / 吻 1', desc: '局内发「卡牌」速查自己的手牌，达到醉度门槛即可出牌', scope: 'group' },
     { cmd: '酒诡规则 / 酒诡榜 / 我的酒量', usage: '酒诡规则 / 酒诡卡牌 / 酒诡场规 / 酒局 / 催酒 / 弃杯 / 酒诡榜 / 我的酒量', desc: '查看规则、卡牌与场规说明、当前像素战况卡、本群酒鬼排行与个人酒量等级 LV', scope: 'group' },
     { cmd: '终止拼酒', usage: '终止拼酒', desc: '管理员强制中止本群当前拼酒对局（不扣分）', scope: 'group', ownerOnly: true },
   ],

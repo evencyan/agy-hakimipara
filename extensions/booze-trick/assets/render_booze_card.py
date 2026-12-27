@@ -184,7 +184,7 @@ def lock(draw, x, y):
     rect(draw, x + 5, y + 8, 2, 4, '#4C3753')
 
 
-def player_panel(draw, p, x, active):
+def player_panel(draw, p, x, active, first=False):
     border = GOLD if active else '#614169'
     panel(draw, x, 96, 450, 196, '#28162D' if active else '#21162C', border, 10, 3)
     rect(draw, x + 11, 101, 428, 2, '#6B422E' if active else '#3D2950')
@@ -193,9 +193,19 @@ def player_panel(draw, p, x, active):
                                     'pppp.', 'ppp..', 'pp...', 'p....'], {'p': PINK}, 3)
     else:
         sparkle(draw, x + 24, 131, '#846493')
+    # 先手固定在等级左侧，当前行动者仍由左侧箭头和外框指示。
+    lv_x = x + 202
+    name_x = x + 40
+    name_end = lv_x
+    if first:
+        name_end = lv_x - 40
+        panel(draw, name_end, 115, 34, 32, '#FFCD56', '#B96129', 5)
+        rect(draw, name_end + 5, 117, 24, 2, '#FFF2A1')
+        rect(draw, name_end + 5, 143, 24, 2, '#E99330')
+        label(draw, (name_end + 17, 130), '先', 20, '#441C27', 26)
     name = strip_unsupported_emoji(p.get('name')) or '匿名群友'
-    label(draw, (x + 40, 130), name, 24, WHITE, 156, 'lm', 18, True)
-    panel(draw, x + 202, 115, 148, 32, '#392242', '#86528A', 4)
+    label(draw, (name_x, 130), name, 24, WHITE, name_end - name_x - 6, 'lm', 18, True)
+    panel(draw, lv_x, 115, 148, 32, '#392242', '#86528A', 4)
     badge = f"LV.{p['lv']}  {p['title']}"
     label(draw, (x + 276, 130), badge, 16, '#EBC4FF', 136)
     sprite(draw, (x + 363, 120), ['.gggg.', 'gwwyyg', 'gwyoyg', 'gyyoyg',
@@ -359,8 +369,9 @@ def render_card(state):
         for y in (13, H - 18):
             rect(draw, x, y, 5, 5, GOLD)
     header(draw, state)
+    first_idx = state.get('firstIdx')
     for i, p in enumerate(state['players']):
-        player_panel(draw, p, 22 + 466 * i, state['turnIdx'] == i)
+        player_panel(draw, p, 22 + 466 * i, state['turnIdx'] == i, first_idx == i)
     tavern(draw)
     for i, cup in enumerate(state['cups']):
         goblet(draw, 212 + 268 * i, cup, i + 1)
@@ -374,8 +385,8 @@ def render_card(state):
         sprite(draw, (x, 570), ['p..', '.p.', '..p', '.p.', 'p..'], {'p': PINK}, 4)
     hint = state['hint']
     # 长昵称优先缩略人名，不能把右侧的有效杯号或操作提示裁掉。
-    head, sep, actions = hint.partition('] · ')
-    if sep and len(head) > 18:
+    head, sep, actions = hint.partition(']')
+    if sep and actions.lstrip().startswith(('｜', '·')) and len(head) > 18:
         hint = head[:17] + '…' + sep + actions
     label(draw, (503, 580), hint, 22, CREAM, 804, minimum=17, shadow=True)
     return image
