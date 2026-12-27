@@ -1,11 +1,12 @@
 {
   "id": "booze-trick",
-  "name": "酒鬼酒诡",
+  "name": "酒鬼酒诡（群聊同人版）",
   "version": "1.0.0",
-  "description": "灵感源自《酒鬼女神的酒诡》的 0-Token 群聊拼酒博弈：3 杯盲选拼酒 + 越醉越强酒诡卡 + 每 3 轮酒馆异变场规 + 超醉绝杀 + 16-bit 像素酒馆战况卡；支持 PvE 单人踢馆与 PvP 群友互灌，支持可选联动今日人品（daily-luck）。",
+  "description": "灵感源自《酒鬼女神的酒诡》的 0-Token 群聊拼酒博弈：3 杯盲选拼酒 + 越醉越强酒诡卡 + 每 3 轮酒馆异变场规 + 超醉绝杀 + 16-bit 像素酒馆战况卡；支持 PvE 单人踢馆与 PvP 群友互灌，支持可选联动今日人品（daily-luck）。非官方同人二创，仅供群聊娱乐，强烈建议在 Steam 支持正版原作！",
   "module": "daily",
   "capsuleId": "booze-trick",
   "capsuleLabel": "酒鬼酒诡",
+  "icon": "assets/icon.png",
   "tags": [
     "娱乐",
     "游戏",
@@ -23,13 +24,13 @@
   "menuCommands": [
     {
       "cmd": "拼酒",
-      "usage": "拼酒 [微醺|狂饮|地狱] [赌注] / 拼酒 @某人 [赌注]",
+      "usage": "拼酒 / 拼酒 狂饮 [赌注] / 拼酒 @某人 [赌注]",
       "desc": "单人向酒馆老板娘（0-Token 本地 AI）发起 PvE 拼酒，或 @群友发起 PvP 拼酒对决",
       "scope": "group"
     },
     {
-      "cmd": "应战 / 拒战 / 取消拼酒",
-      "usage": "应战 / 拒战 / 取消拼酒（局内可双方「同意散桌」）",
+      "cmd": "接战 / 拒绝 / 取消拼酒",
+      "usage": "接战 / 拒绝 / 取消拼酒（局内可双方「同意散桌」）",
       "desc": "接受、拒绝或撤回 PvP 拼酒邀请，局内协商平局散桌",
       "scope": "group"
     },
@@ -57,6 +58,30 @@
       "desc": "管理员强制中止本群当前拼酒对局（不扣分）",
       "scope": "group",
       "ownerOnly": true
+    }
+  ],
+  "previewChat": [
+    {
+      "role": "user",
+      "sender": "小明",
+      "text": "拼酒 @小红 10"
+    },
+    {
+      "role": "bot",
+      "text": "[小明] 邀请 [小红] 拼酒，押 10 人品\n请在 60 秒内发「接战」或「拒绝」，发起人可发「取消拼酒」"
+    },
+    {
+      "role": "user",
+      "sender": "小红",
+      "text": "接战"
+    },
+    {
+      "role": "bot",
+      "text": "接战成功！每轮结束交换先手"
+    },
+    {
+      "role": "bot",
+      "image": "assets/preview-card.png"
     }
   ],
   "author": "evencyan",

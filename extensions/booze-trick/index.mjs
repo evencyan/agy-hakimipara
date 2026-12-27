@@ -1,6 +1,6 @@
 const EXTENSION_META = Object.freeze({
   id: 'booze-trick',
-  name: '酒鬼酒诡',
+  name: '酒鬼酒诡（群聊同人版）',
   capsuleLabel: '酒鬼酒诡',
   version: '1.0.0',
 });
@@ -772,15 +772,26 @@ function effectiveReq(match, code) {
   return CARDS[code].req + (match.activeTwist === 'brain_fog' ? 5 : 0);
 }
 
+function cardPoolFor(match, player) {
+  if (player?.bot && match.difficulty !== '地狱') {
+    return CARD_KEYS.filter((code) => !CARDS[code].full);
+  }
+  return CARD_KEYS;
+}
+
 function drawCards(match, player, count = 1) {
-  for (let i = 0; i < count && player.hand.length < match.maxHandSize; i++) player.hand.push(pick(CARD_KEYS));
+  const pool = cardPoolFor(match, player);
+  for (let i = 0; i < count && player.hand.length < match.maxHandSize; i++) player.hand.push(pick(pool));
 }
 
 function changeTwist(match, lines) {
   match.activeTwist = pick(TWIST_KEYS.filter((code) => code !== match.activeTwist));
   const twist = TWISTS[match.activeTwist];
   if (match.activeTwist === 'chaos_shuffle') {
-    for (const p of match.players) p.hand = p.hand.map(() => pick(CARD_KEYS));
+    for (const p of match.players) {
+      const pool = cardPoolFor(match, p);
+      p.hand = p.hand.map(() => pick(pool));
+    }
   }
   lines.push(`酒馆异变「${twist.name}」${twist.help}`);
 }
@@ -788,7 +799,9 @@ function changeTwist(match, lines) {
 function beginRound(match, lines) {
   if (match.round > 0) {
     for (const p of match.players) drawCards(match, p);
-    if (match.mode === 'pvp') match.firstIdx = 1 - match.firstIdx;
+    if (match.mode === 'pvp' || (match.mode === 'pve' && match.difficulty === '地狱')) {
+      match.firstIdx = 1 - match.firstIdx;
+    }
   }
   match.round++;
   match.turnIdx = match.firstIdx;
@@ -800,6 +813,17 @@ function beginRound(match, lines) {
     changeTwist(match, lines);
   }
   dealCups(match);
+  if (match.mode === 'pve' && match.difficulty === '地狱' && match.firstIdx === 1) {
+    lines.push(`🔥 第 ${match.round} 轮由 [${match.players[1].name}] 夺得先手！`);
+  }
+}
+
+function advanceRound(store, match, lines) {
+  beginRound(match, lines);
+  if (match.mode === 'pve' && match.turnIdx === 1) {
+    return botTurn(store, match, lines);
+  }
+  return null;
 }
 
 function startGame(store, match, config, lines) {
@@ -865,7 +889,7 @@ function drink(store, match, idx, pos, lines) {
   return checkOut(match, idx, lines);
 }
 
-function endNormalRound(match, lines) {
+function endNormalRound(store, match, lines) {
   const [a, b] = match.roundDegrees;
   if (match.activeTwist === 'booze_curse' && a !== b) {
     const idx = a < b ? 0 : 1;
@@ -874,8 +898,7 @@ function endNormalRound(match, lines) {
     lines.push(`酒鬼诅咒！${player.name} 的酒量上限降至 ${player.maxDrunk}`);
     if (checkOut(match, idx, lines) !== null) return idx;
   }
-  beginRound(match, lines);
-  return null;
+  return advanceRound(store, match, lines);
 }
 
 function reroll(match, player, rule, lines) {
@@ -1010,6 +1033,9 @@ function planBot({ pool, cups, activeTwist, difficulty, self, rival }, allowCard
     const kill = rival.drunk + high.value >= rival.maxDrunk + (activeTwist === 'final_call' ? 10 : 0);
     if (can('pukey_kiss') && high.value > 0 && (kill || high.value >= 6 || margin <= 6)) return cast('pukey_kiss', high);
     if (options.length === 3 && can('chaos_bell') && margin > 6) return cast('chaos_bell');
+    if (options.length === 3 && can('double_drink') && high.revealed && high.value >= 6 && (ordered[0].value + ordered[1].value) < margin) {
+      return { code: 'double_drink', positions: [ordered[0].pos, ordered[1].pos] };
+    }
   }
   if (margin <= 8 && can('sober')) return cast('sober');
   if (low.revealed && low.value < 0 && low.mult < 16 && can('blessing')) return cast('blessing', low);
@@ -1030,18 +1056,21 @@ function botTurn(store, match, lines) {
     const out = playCard(store, match, action.code, action.positions, lines);
     if (out !== null) return out;
     if (CARDS[action.code].ends) {
-      beginRound(match, lines);
-      return null;
+      return advanceRound(store, match, lines);
     }
     action = plan(false);
   }
-  return drink(store, match, 1, action.pos, lines) ?? endNormalRound(match, lines);
+  const out = drink(store, match, 1, action.pos, lines);
+  if (out !== null) return out;
+  if (match.turnIdx !== match.firstIdx) return endNormalRound(store, match, lines);
+  match.turnIdx = 0;
+  return null;
 }
 
 function normalDrink(store, match, pos, lines) {
   const out = drink(store, match, match.turnIdx, pos, lines);
   if (out !== null) return out;
-  if (match.turnIdx !== match.firstIdx) return endNormalRound(match, lines);
+  if (match.turnIdx !== match.firstIdx) return endNormalRound(store, match, lines);
   match.turnIdx = 1 - match.firstIdx;
   if (match.mode === 'pve') return botTurn(store, match, lines);
   return null;
@@ -1391,14 +1420,23 @@ function describeMode(match) {
   return match.stake > 0 ? `${mode} · 押 ${match.stake} ${stakeUnit(match)}` : mode;
 }
 
+function formatCupChoices(availPositions) {
+  if (availPositions.length === 3) return '喝 1~3';
+  if (availPositions.length === 2 && availPositions[1] - availPositions[0] === 1) {
+    return `喝 ${availPositions[0]}~${availPositions[1]}`;
+  }
+  return `喝 ${availPositions.join('、')}`;
+}
+
 function battleView(match) {
   const { cups, pool } = publicTable(match);
   const current = match.players[match.turnIdx];
   const canReroll = fullTable(match) && !match.cupsLocked && (!match.rerolls || current.chips > 0);
   const playable = current.hand.some((code) => current.drunk >= effectiveReq(match, code)
     && (!CARDS[code].full || fullTable(match)) && (code !== 'check' || cups.some((c) => available(c) && !c.revealed)));
+  const availPositions = cups.filter(available).map((c) => c.pos + 1);
   const moves = [canReroll && '换酒', !match.twistChanged && current.chips > 0 && '换规',
-    playable && '出牌', '喝 ' + cups.filter(available).map((c) => c.pos + 1).join(' / ')].filter(Boolean);
+    playable && '出牌', formatCupChoices(availPositions)].filter(Boolean);
   return {
     round: match.round, modeLabel: describeMode(match), turnIdx: match.turnIdx,
     twist: TWISTS[match.activeTwist] || null, untilTwist: 3 - (match.round - 1) % 3,
@@ -1408,7 +1446,7 @@ function battleView(match) {
       hand: p.hand.map((code) => ({ name: CARDS[code].cmd, req: effectiveReq(match, code) })),
     })),
     cups, pool: pool.map((code) => `${DRINKS[code].name}(${signed(DRINKS[code].baseDeg)})`),
-    hint: `轮到 [${current.name}] · ${moves.join('  /  ')}`,
+    hint: `轮到 [${current.name}]  ｜  ${moves.join('  ·  ')}`,
   };
 }
 
@@ -1650,7 +1688,7 @@ function challenge(ctx, clean, store, config, members) {
     match.inviterIsOwner = ctx.isOwner === true;
     persistTurn(store, sessionKey, match, config, log);
     const invitation = `[${me}] 邀请 [${match.players[1].name}] 拼酒，押 ${stake} ${stakeUnit(match)}`;
-    return history(`${invitation}\n请在 60 秒内发「应战」或「拒战」，发起人可发「取消拼酒」`, invitation);
+    return history(`${invitation}\n请在 60 秒内发「接战」或「拒绝」，发起人可发「取消拼酒」`, invitation);
   }
   const lines = [`酒馆开门！${me} 向 ${botName} 踢馆`];
   startGame(store, match, config, lines);
@@ -1666,7 +1704,7 @@ function acceptInvite(store, sessionKey, match, config, log) {
     removeMatch(store, sessionKey);
     return reply(`${error}，本次邀请已取消`);
   }
-  const lines = ['应战成功！每轮结束交换先手'];
+  const lines = ['接战成功！每轮结束交换先手'];
   startGame(store, match, config, lines);
   persistTurn(store, sessionKey, match, config, log);
   return showTable(sessionKey, match, config, lines);
@@ -1674,9 +1712,9 @@ function acceptInvite(store, sessionKey, match, config, log) {
 
 function rules(config) {
   return [
-    '酒鬼酒诡 · 盲选三杯，谁先爆表谁输',
-    '拼酒 [微醺/狂饮/地狱] [押分] · 不填押分即可免费踢馆',
-    `拼酒 @群友 [押分] · 默认 ${config.defaultStake} 分，60 秒内应战，逐轮交换先手`,
+    '酒鬼酒诡（群聊同人版） · 盲选三杯，谁先爆表谁输',
+    '拼酒 [微醺/狂饮/地狱] [押分] · 不填押分即可免费踢馆（地狱档偶轮由老板娘先手）',
+    `拼酒 @群友 [押分] · 默认 ${config.defaultStake} 分，60 秒内发「接战/拒绝」，逐轮交换先手`,
     '先手可换酒，首换免费，再换花 1 筹码。换规每轮一次，花 1 筹码。',
     '先出牌再喝 1~3。双方各喝一杯即换轮，终结牌直接换轮。酒量达到上限会吐魂，上限再加 10 是超醉线。',
     '每轮各摸一张牌。查验、祝福、天狱会锁定酒杯。第 4、7、10…轮更换场规。',
@@ -1734,7 +1772,7 @@ function act(store, sessionKey, match, command, args, config, log) {
     const error = cardError(match, player, code, positions);
     if (error) return reply(error);
     out = playCard(store, match, code, positions, lines);
-    if (out === null && CARDS[code].ends) beginRound(match, lines);
+    if (out === null && CARDS[code].ends) out = advanceRound(store, match, lines);
   }
   if (out !== null) return finishMatch(store, sessionKey, match, out, lines, `${match.players[out].name} 爆表吐魂`);
   persistTurn(store, sessionKey, match, config, log);
@@ -1742,14 +1780,24 @@ function act(store, sessionKey, match, command, args, config, log) {
 }
 
 const EXACT_COMMANDS = new Set([
-  '应战', '拒战', '取消拼酒', '同意散桌', '换酒', '换规', '酒诡规则', '酒诡卡牌', '酒诡场规',
+  '接战', '拒绝', '应战', '拒战', '取消拼酒', '同意散桌', '换酒', '换规', '酒诡规则', '酒诡卡牌', '酒诡场规',
   '酒局', '催酒', '弃杯', '酒诡榜', '我的酒量', '终止拼酒',
 ]);
+
+function splitCommandAndArgs(clean) {
+  const parts = clean.split(/\s+/);
+  if (parts.length >= 2 || EXACT_COMMANDS.has(clean)) return [parts[0], parts.slice(1)];
+  const compactSingle = /^(喝|查验|突破|祝福|天狱|吻)([123])$/.exec(clean);
+  if (compactSingle) return [compactSingle[1], [compactSingle[2]]];
+  const compactDouble = /^(双饮)([123])\s*([123])$/.exec(clean);
+  if (compactDouble) return [compactDouble[1], [compactDouble[2], compactDouble[3]]];
+  return [parts[0], parts.slice(1)];
+}
 
 async function handleMessage(ctx) {
   const { sessionKey, userId, mentions, log, isOwner } = ctx;
   const clean = cleanCommand(ctx.text, mentions);
-  const [command, ...args] = clean.split(/\s+/);
+  const [command, args] = splitCommandAndArgs(clean);
   const opening = /^拼酒(?:\s|[@＠]|$)/.test(clean);
   if (!opening && !EXACT_COMMANDS.has(clean) && command !== '喝' && !CARD_COMMANDS.has(command)) return pass();
   if (isUserBannedByGroupBan(sessionKey, userId, isOwner)) return pass();
@@ -1779,17 +1827,23 @@ async function handleMessage(ctx) {
     return history('管理员已终止拼酒，不扣分', '管理员无损终止拼酒');
   }
   if (match.status === 'waiting') {
-    if (clean === '酒局' || clean === '催酒') return reply(`等待 ${match.players[1].name} 发「应战」或「拒战」`);
+    if (clean === '酒局' || clean === '催酒') return reply(`等待 ${match.players[1].name} 发「接战」或「拒绝」`);
     if (clean === '取消拼酒') {
       if (idx !== 0) return reply('只有发起人可以撤回邀请');
       removeMatch(store, sessionKey);
       return reply('已取消拼酒邀请');
     }
-    if (clean !== '应战' && clean !== '拒战') return pass();
-    if (idx !== 1) return reply('仅被邀请的群友可以应战或拒战');
-    if (clean === '拒战') {
+    const isAccept = clean === '接战' || clean === '应战';
+    const isDecline = clean === '拒绝' || clean === '拒战';
+    if (!isAccept && !isDecline) return pass();
+    if (idx !== 1) {
+      // 避免误拦同群其他人的恶魔轮盘「接战/拒绝」
+      if (clean === '接战' || clean === '拒绝') return pass();
+      return reply('仅被邀请的群友可以接战或拒绝');
+    }
+    if (isDecline) {
       removeMatch(store, sessionKey);
-      return reply('已拒战，酒桌收起了');
+      return reply('已拒绝拼酒，酒桌收起了');
     }
     return acceptInvite(store, sessionKey, match, config, log);
   }
@@ -1815,6 +1869,7 @@ async function handleMessage(ctx) {
     saveStore(store);
     return reply(`请 [${match.players[1 - idx].name}] 在 30 秒内回复「同意散桌」，不重置行动计时`);
   }
+  if (clean === '接战' || clean === '拒绝') return pass();
   if (clean === '应战' || clean === '拒战') return reply('酒局已经开始');
   if (idx !== match.turnIdx) return reply(`现在轮到 [${current.name}] 行动`);
   return act(store, sessionKey, match, command, args, config, log);
@@ -1855,7 +1910,7 @@ if (process.env.QQ_CAT_PLUGIN_SANDBOX === '1' || process.env.BOOZE_TRICK_RESTORE
 
 export default {
   ...EXTENSION_META,
-  description: '灵感源自《酒鬼女神的酒诡》的 0-Token 群聊拼酒博弈：3 杯盲选拼酒 + 越醉越强酒诡卡 + 每 3 轮酒馆异变场规 + 超醉绝杀 + 16-bit 像素酒馆战况卡；支持 PvE 单人踢馆与 PvP 群友互灌，支持可选联动今日人品（daily-luck）。',
+  description: '灵感源自《酒鬼女神的酒诡》的 0-Token 群聊拼酒博弈：3 杯盲选拼酒 + 越醉越强酒诡卡 + 每 3 轮酒馆异变场规 + 超醉绝杀 + 16-bit 像素酒馆战况卡；支持 PvE 单人踢馆与 PvP 群友互灌，支持可选联动今日人品（daily-luck）。非官方同人二创，仅供群聊娱乐，强烈建议在 Steam 支持正版原作！',
   module: 'daily',
   capsuleId: 'booze-trick',
   author: 'evencyan',
@@ -1865,8 +1920,8 @@ export default {
   menuGroup: '娱乐互动',
   menuAliases: ['酒鬼酒诡', '酒诡', '拼酒', '酒馆酒诡'],
   menuCommands: [
-    { cmd: '拼酒', usage: '拼酒 [微醺|狂饮|地狱] [赌注] / 拼酒 @某人 [赌注]', desc: '单人向酒馆老板娘（0-Token 本地 AI）发起 PvE 拼酒，或 @群友发起 PvP 拼酒对决', scope: 'group' },
-    { cmd: '应战 / 拒战 / 取消拼酒', usage: '应战 / 拒战 / 取消拼酒（局内可双方「同意散桌」）', desc: '接受、拒绝或撤回 PvP 拼酒邀请，局内协商平局散桌', scope: 'group' },
+    { cmd: '拼酒', usage: '拼酒 / 拼酒 狂饮 [赌注] / 拼酒 @某人 [赌注]', desc: '单人向酒馆老板娘（0-Token 本地 AI）发起 PvE 拼酒，或 @群友发起 PvP 拼酒对决', scope: 'group' },
+    { cmd: '接战 / 拒绝 / 取消拼酒', usage: '接战 / 拒绝 / 取消拼酒（局内可双方「同意散桌」）', desc: '接受、拒绝或撤回 PvP 拼酒邀请，局内协商平局散桌', scope: 'group' },
     { cmd: '喝 1~3 / 换酒 / 换规', usage: '喝 1 | 喝 2 | 喝 3 / 换酒 / 换规', desc: '轮到你时选杯干杯，或消耗筹码重随酒单/重随当前酒馆异变场规（每轮首次换酒免费）', scope: 'group' },
     { cmd: '使用酒诡卡', usage: '查验 1 / 醒酒 / 双饮 1 2 / 突破 1 / 祝福 1 / 天狱 1 / 混乱 / 吻 1', desc: '满足醉酒度门槛即可打出酒诡卡干预酒局，越醉越强', scope: 'group' },
     { cmd: '酒诡规则 / 酒诡榜 / 我的酒量', usage: '酒诡规则 / 酒诡卡牌 / 酒诡场规 / 酒局 / 催酒 / 弃杯 / 酒诡榜 / 我的酒量', desc: '查看规则、卡牌与场规说明、当前像素战况卡、本群酒鬼排行与个人酒量等级 LV', scope: 'group' },
