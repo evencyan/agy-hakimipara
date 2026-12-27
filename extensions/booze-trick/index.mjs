@@ -282,6 +282,8 @@ function isGroupAdminMember(liveMembers, uid) {
 function collectKnownMembers(sessionKey, config = null, currentSender = null, liveMembers = null) {
   const platform = detectPlatform(sessionKey);
   const mode = normalizeNamePriority(config);
+  const GENERIC_PRIVATE_NAMES = new Set(['私聊', '好友', '未知', '匿名群友']);
+  const isPrivateSession = /(?:^|:)private:/i.test(String(sessionKey || ''));
   const byId = new Map();
   const add = (uid, name, priority = 0, inCurrentSession = false) => {
     const id = String(uid ?? '').trim();
@@ -293,7 +295,7 @@ function collectKnownMembers(sessionKey, config = null, currentSender = null, li
     }
     if (inCurrentSession) rec.inCurrentSession = true;
     const clean = String(name ?? '').trim();
-    if (clean) {
+    if (clean && !(isPrivateSession && GENERIC_PRIVATE_NAMES.has(clean))) {
       rec.names.add(clean);
       if (priority >= rec.priority || !rec.primaryName) {
         rec.primaryName = clean;
@@ -307,8 +309,8 @@ function collectKnownMembers(sessionKey, config = null, currentSender = null, li
   const pNick = mode === 'group_card_then_remark' ? 3 : 2;
   const pRemark = mode === 'remark' ? 5 : (mode === 'group_card_then_remark' ? 2 : 0);
 
-  if (currentSender?.userId != null && currentSender?.name) {
-    add(currentSender.userId, currentSender.name, pCurrent, true);
+  if (currentSender?.userId != null) {
+    add(currentSender.userId, currentSender.name || '', pCurrent, true);
   }
 
   if (Array.isArray(liveMembers)) {
@@ -356,9 +358,9 @@ function collectKnownMembers(sessionKey, config = null, currentSender = null, li
 function resolveDisplayName(sessionKey, userId, config = null, senderName = '', liveMembers = null) {
   const uid = String(userId ?? '').trim();
   if (!uid) return '匿名群友';
-  const currentSender = senderName ? { userId: uid, name: senderName } : null;
+  const currentSender = { userId: uid, name: senderName || '' };
   const members = collectKnownMembers(sessionKey, config, currentSender, liveMembers);
-  return members.get(uid)?.primaryName || '匿名群友';
+  return members.get(uid)?.primaryName || (/(?:^|:)private:/i.test(String(sessionKey || '')) ? '玩家' : '匿名群友');
 }
 
 function resolveMemberTarget(rawTarget, sessionKey, config = null, liveMembers = null) {
@@ -430,7 +432,7 @@ function loadBotMeta() {
   botMetaCache = {
     checkedAt: now,
     selfIds,
-    tavernName: [roleState?.role, sv2?.selfNickname, cfg?.wechat?.selfName]
+    tavernName: [roleState?.role, sv2?.selfNickname]
       .find((value) => typeof value === 'string' && value.trim()) || '老板娘哈基米',
     nameHints: [...hints].filter(Boolean),
   };
@@ -1285,6 +1287,11 @@ function extractQqGroupId(sessionKey) {
   return m ? m[1] : '';
 }
 
+function extractQqPrivateId(sessionKey) {
+  const m = /^(?:qq:)?private:(\d+)$/i.exec(String(sessionKey || '').trim());
+  return m ? m[1] : '';
+}
+
 function readOneBotHttpConfig() {
   const cfg = readJsonSafe(BRIDGE_CONFIG_FILE);
   const ob = cfg?.onebot;
@@ -1323,24 +1330,29 @@ function liveSettings() {
 }
 
 function canSend(sessionKey, allowLanHttp) {
-  if (!extractQqGroupId(sessionKey)) return false;
+  if (!extractQqGroupId(sessionKey) && !extractQqPrivateId(sessionKey)) return false;
   const { httpUrl } = readOneBotHttpConfig();
   return Boolean(httpUrl && isAllowedOneBotHttpUrl(httpUrl, { allowLanHttp }));
 }
 
 async function postOneBotGroupMessage(sessionKey, message, allowLanHttp, timeoutMs = 6000) {
   const groupId = extractQqGroupId(sessionKey);
+  const privateId = groupId ? '' : extractQqPrivateId(sessionKey);
   const { httpUrl, token } = readOneBotHttpConfig();
   // 后台任务实际发送前重新确认，不能沿用开局时的内网放行状态。
   const allowed = allowLanHttp === true && liveSettings().allowLanHttpOneBot === true;
-  if (!groupId || !httpUrl || !isAllowedOneBotHttpUrl(httpUrl, { allowLanHttp: allowed })) {
+  if ((!groupId && !privateId) || !httpUrl || !isAllowedOneBotHttpUrl(httpUrl, { allowLanHttp: allowed })) {
     throw new Error('OneBot 推送地址不可用');
   }
   const headers = { 'content-type': 'application/json' };
   if (token) headers.authorization = `Bearer ${token}`;
-  const resp = await fetch(`${httpUrl}/send_group_msg`, {
+  const endpoint = groupId ? `${httpUrl}/send_group_msg` : `${httpUrl}/send_private_msg`;
+  const payload = groupId
+    ? { group_id: Number(groupId), message }
+    : { user_id: Number(privateId), message };
+  const resp = await fetch(endpoint, {
     method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
-    body: JSON.stringify({ group_id: Number(groupId), message }),
+    body: JSON.stringify(payload),
   });
   if (!resp.ok) throw new Error('OneBot 请求失败');
   const data = await resp.json();
