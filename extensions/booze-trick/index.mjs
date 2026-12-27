@@ -1703,9 +1703,13 @@ function checkPlayers(store, sessionKey, match, config, deferTarget = false) {
 
 function challenge(ctx, clean, store, config, members) {
   const { sessionKey, userId, senderName, mentions, log } = ctx;
-  if (store.active[sessionKey]) return reply('本群已有一桌拼酒，请发「酒局」查看');
+  const isPrivate = ctx.kind === 'private';
+  if (store.active[sessionKey]) return reply(isPrivate ? '当前已有一桌拼酒，请发「酒局」查看' : '本群已有一桌拼酒，请发「酒局」查看');
   const spec = parseChallenge(clean, mentions);
   if (spec.error) return reply(spec.error);
+  if (isPrivate && !spec.difficulty) {
+    return reply('私聊仅支持单人向老板娘踢馆（PvE），直接发「拼酒」「拼酒 狂饮」「拼酒 地狱」即可开桌；双人 PvP 请在群聊中发起');
+  }
   const target = spec.difficulty ? { bot: true } : findTarget(spec, ctx, config, members);
   if (target.error) return reply(safeName(target.error));
   const pve = !!target.bot;
@@ -1811,7 +1815,7 @@ function board(store, sessionKey) {
     `${i + 1}. ${safeName(s.name)} · ${s.wins}胜 ${s.losses}负 · 超醉绝杀 ${s.overkills} 次`)].join('\n');
 }
 
-function myLevel(store, sessionKey, userId, config) {
+function myLevel(store, sessionKey, userId, config, isPrivate = false) {
   const key = resolveCanonicalUserKey(sessionKey, userId, config);
   const p = store.profiles[key] ?? {};
   const badges = profileBadges(p);
@@ -1821,7 +1825,7 @@ function myLevel(store, sessionKey, userId, config) {
   const points = store.stats[sessionKey]?.[userId]?.points ?? DEFAULT_STANDALONE_POINTS;
   const lines = [
     `LV.${lv} ${titleOf(lv)} · ${p.exp || 0} EXP · ${next}`,
-    `${p.wins || 0}胜 ${p.losses || 0}负 · 本群酒馆积分 ${points}`,
+    `${p.wins || 0}胜 ${p.losses || 0}负 · ${isPrivate ? '当前' : '本群'}酒馆积分 ${points}`,
     `踢馆酒量 +${bonus.maxDrunkBonus} · 筹码 +${bonus.chipsBonus} · 起手 ${Math.min(config.maxHandSize, bonus.startHandCount)} 张`,
   ];
   if (badges.length) {
@@ -1873,23 +1877,24 @@ function splitCommandAndArgs(clean) {
 
 async function handleMessage(ctx) {
   const { sessionKey, userId, mentions, log, isOwner } = ctx;
+  const isPrivate = ctx.kind === 'private';
   const clean = cleanCommand(ctx.text, mentions);
   const [command, args] = splitCommandAndArgs(clean);
   const opening = /^拼酒(?:\s|[@＠]|$)/.test(clean);
   if (!opening && !EXACT_COMMANDS.has(clean) && command !== '喝' && !CARD_COMMANDS.has(command)) return pass();
-  if (isUserBannedByGroupBan(sessionKey, userId, isOwner)) return pass();
+  if (!isPrivate && isUserBannedByGroupBan(sessionKey, userId, isOwner)) return pass();
   const config = normalizeConfig(ctx.config);
   if (clean === '酒诡规则') return reply(rules(config));
   if (clean === '酒诡卡牌') return reply(cardGuide());
   if (clean === '酒诡场规') return reply(Object.values(TWISTS).map((t) => `${t.name} · ${t.help}`).join('\n'));
 
   // 等待成员表后重新读盘，不让旧快照覆盖等待期间的出牌、应战或超时。
-  const needMembers = (opening && (/[@＠]/.test(clean) || mentions.length)) || (clean === '终止拼酒' && !isOwner);
+  const needMembers = !isPrivate && ((opening && (/[@＠]/.test(clean) || mentions.length)) || (clean === '终止拼酒' && !isOwner));
   const members = needMembers ? await fetchLiveGroupMembers(ctx.getGroupMembers) : [];
   if (needMembers && isUserBannedByGroupBan(sessionKey, userId, isOwner)) return pass();
   const store = loadStore();
-  if (clean === '酒诡榜') return reply(board(store, sessionKey));
-  if (clean === '我的酒量') return reply(myLevel(store, sessionKey, userId, config));
+  if (clean === '酒诡榜') return reply(isPrivate ? '酒诡榜仅在群聊中可用，私聊可发「我的酒量」查看个人等级与酒馆记录' : board(store, sessionKey));
+  if (clean === '我的酒量') return reply(myLevel(store, sessionKey, userId, config, isPrivate));
   const match = store.active[sessionKey];
   // 通用短指令先判归属，旁观者和其他插件的消息不能触发过期清理或补结算。
   const idx = match?.players?.findIndex((p) => !p.bot && p.id === userId) ?? -1;
@@ -1903,11 +1908,11 @@ async function handleMessage(ctx) {
     if (stale) return stale;
   }
   if (opening) return challenge(ctx, clean, store, config, members);
-  if (!match) return ['酒局', '终止拼酒'].includes(clean) ? reply('本群暂无酒局，发「拼酒」可以开桌') : pass();
+  if (!match) return ['酒局', '终止拼酒'].includes(clean) ? reply(isPrivate ? '当前暂无酒局，发「拼酒」可以开桌' : '本群暂无酒局，发「拼酒」可以开桌') : pass();
   if (clean === '终止拼酒') {
-    if (!isOwner && !isGroupAdminMember(members, userId)) return reply('只有机器人主人、群主或群管理员可以终止拼酒');
+    if (!isPrivate && !isOwner && !isGroupAdminMember(members, userId)) return reply('只有机器人主人、群主或群管理员可以终止拼酒');
     removeMatch(store, sessionKey);
-    return history('管理员已终止拼酒，不扣分', '管理员无损终止拼酒');
+    return history(isPrivate ? '已终止当前拼酒，不扣分' : '管理员已终止拼酒，不扣分', isPrivate ? '私聊无损终止拼酒' : '管理员无损终止拼酒');
   }
   if (match.status === 'waiting') {
     if (clean === '酒局' || clean === '催酒') return reply(`等待 ${match.players[1].name} 发「接战」或「拒绝」`);
@@ -1955,7 +1960,7 @@ async function handleMessage(ctx) {
 
 async function onMessage(ctx) {
   const userId = String(ctx.userId ?? '').trim();
-  if (ctx.kind !== 'group' || !validId(userId) || !validId(ctx.sessionKey)) return pass();
+  if ((ctx.kind !== 'group' && ctx.kind !== 'private') || !validId(userId) || !validId(ctx.sessionKey)) return pass();
   try {
     return await handleMessage({ ...ctx, userId, mentions: Array.isArray(ctx.mentions) ? ctx.mentions : [] });
   } catch {
@@ -1998,12 +2003,12 @@ export default {
   menuGroup: '娱乐互动',
   menuAliases: ['酒鬼酒诡', '酒诡', '拼酒', '酒馆酒诡'],
   menuCommands: [
-    { cmd: '拼酒', usage: '拼酒 / 拼酒 狂饮 [赌注] / 拼酒 @某人 [赌注]', desc: '单人向酒馆老板娘（0-Token 本地 AI）发起 PvE 拼酒，或 @群友发起 PvP 拼酒对决', scope: 'group' },
+    { cmd: '拼酒', usage: '拼酒 / 拼酒 狂饮 [赌注] / 拼酒 @某人 [赌注]', desc: '单人向酒馆老板娘（0-Token 本地 AI）发起 PvE 拼酒（群聊/私聊均可），或在群聊 @群友发起 PvP 拼酒对决', scope: 'both' },
     { cmd: '接战 / 拒绝 / 取消拼酒', usage: '接战 / 拒绝 / 取消拼酒（局内可双方「同意散桌」）', desc: '接受、拒绝或撤回 PvP 拼酒邀请，局内协商平局散桌', scope: 'group' },
-    { cmd: '喝 1~3 / 换酒 / 换规', usage: '喝 1 | 喝 2 | 喝 3 / 换酒 / 换规', desc: '轮到你时选杯干杯，或消耗筹码重随酒单/重随当前酒馆异变场规（每轮首次换酒免费）', scope: 'group' },
-    { cmd: '使用酒诡卡', usage: '卡牌 / 查验 1 / 醒酒 / 双饮 1 2 / 突破 1 / 祝福 1 / 天狱 1 / 混乱 / 吻 1', desc: '局内发「卡牌」速查自己的手牌，达到醉度门槛即可出牌', scope: 'group' },
-    { cmd: '酒诡规则 / 酒诡榜 / 我的酒量', usage: '酒诡规则 / 酒诡卡牌 / 酒诡场规 / 酒局 / 催酒 / 弃杯 / 酒诡榜 / 我的酒量', desc: '查看规则、卡牌与场规说明、当前像素战况卡、本群酒鬼排行与个人酒量等级 LV', scope: 'group' },
-    { cmd: '终止拼酒', usage: '终止拼酒', desc: '管理员强制中止本群当前拼酒对局（不扣分）', scope: 'group', ownerOnly: true },
+    { cmd: '喝 1~3 / 换酒 / 换规', usage: '喝 1 | 喝 2 | 喝 3 / 换酒 / 换规', desc: '轮到你时选杯干杯，或消耗筹码重随酒单/重随当前酒馆异变场规（每轮首次换酒免费）', scope: 'both' },
+    { cmd: '使用酒诡卡', usage: '卡牌 / 查验 1 / 醒酒 / 双饮 1 2 / 突破 1 / 祝福 1 / 天狱 1 / 混乱 / 吻 1', desc: '局内发「卡牌」速查自己的手牌，达到醉度门槛即可出牌', scope: 'both' },
+    { cmd: '酒诡规则 / 酒诡榜 / 我的酒量', usage: '酒诡规则 / 酒诡卡牌 / 酒诡场规 / 酒局 / 催酒 / 弃杯 / 酒诡榜 / 我的酒量', desc: '查看规则、卡牌与场规说明、当前像素战况卡、本群酒鬼排行与个人酒量等级 LV', scope: 'both' },
+    { cmd: '终止拼酒', usage: '终止拼酒', desc: '管理员强制中止本群当前拼酒对局（私聊可自行终止，不扣分）', scope: 'both', ownerOnly: true },
   ],
   settings,
   hooks: { onMessage },
