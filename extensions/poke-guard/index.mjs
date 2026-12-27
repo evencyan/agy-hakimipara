@@ -31,9 +31,11 @@ const PERSIST_DEBOUNCE_MS = 1_500;
 const MAX_PERSIST_WINDOW_MS = 120 * 60 * 1000;
 const MAX_POKEBACK_PERSIST_MS = 24 * 60 * 60 * 1000;
 const MAX_CUSTOM_PRESETS = 20;
+const MAX_COOLDOWN_MS = 60 * 60 * 1000;
 
 let persistTimer = null;
 let persistSuspended = false;
+let persistenceError = '';
 
 const EXTENSION_META = Object.freeze({
   id: 'poke-guard',
@@ -71,8 +73,6 @@ export const BUILTIN_PRESETS = Object.freeze([
   }),
 ]);
 
-const INITIAL_CUSTOM_PRESETS = Object.freeze([]);
-
 const DEFAULT_CURVE_CONFIG = BUILTIN_PRESETS[0].params;
 
 const FILLER_WORDS_EXACT = new Set([
@@ -91,42 +91,19 @@ const MAX_USERS_PER_GROUP = 500;
 const USER_ANNOUNCE_COOLDOWN_MS = 10 * 60 * 1000; // 同群每 10 分钟最多触发 1 次个人冷却吐槽
 const POKE_META_FRESHNESS_MS = 15_000;            // 仅信任 15 秒内的磁盘 poke 记录
 
-// Per-group sliding window timestamps of non-owner pokes: sessionKey -> number[]
-const groupPokeTimes = new Map();
-// Per-user sliding window timestamps: `${sessionKey}::${actorId}` -> number[]
-const userPokeTimes = new Map();
-// Active cooldown deadlines: sessionKey -> tsMs, `${sessionKey}::${actorId}` -> tsMs
+// 只为滑窗设置容量上限。到期时间独立存储，窗口淘汰不能提前解禁。
+const windows = new Map(); // sessionKey -> { group: number[], users: Map<actorKey, number[]> }
 const groupCooldownUntil = new Map();
 const userCooldownUntil = new Map();
-// Rate limit personal cooldown announcements per group: sessionKey -> tsMs
 const groupLastUserAnnounceAt = new Map();
-// Last 0-Token first-poke pokeBack timestamp per user: `${sessionKey}::${actorId}` -> tsMs
 const userLastPokeBackAt = new Map();
-// Cached owner display names per group as fallback if social-v2.json hasn't flushed yet
-const cachedOwnerNamesByGroup = new Map(); // sessionKey -> Set<string>
-// Cached senderLower -> userId per group to prevent splitting userPokeTimes between numeric userId and fallback nickname
-const cachedUserIdByGroupAndName = new Map(); // sessionKey -> Map<string, string>
-
-function rememberGroupActorId(sessionKey, senderName, userId) {
-  const nameLower = String(senderName || '').trim().toLowerCase();
-  const uid = String(userId || '').trim();
-  if (!sessionKey || !nameLower || !uid || nameLower === uid.toLowerCase()) return;
-  let nameMap = cachedUserIdByGroupAndName.get(sessionKey);
-  if (!nameMap) {
-    nameMap = new Map();
-    cachedUserIdByGroupAndName.set(sessionKey, nameMap);
-    pruneMapCapacity(cachedUserIdByGroupAndName, MAX_GROUPS);
-  }
-  nameMap.set(nameLower, uid);
-  pruneMapCapacity(nameMap, MAX_USERS_PER_GROUP);
-}
 
 // Lightweight mtime+size cache for social-v2.json to avoid redundant full parses on burst pokes
-let diskStateCache = { mtimeMs: 0, size: -1, parsed: null };
+let diskStateCache = null;
 
 const recentLogs = [];
 
-const stats = {
+const EMPTY_STATS = Object.freeze({
   totalGroupPokes: 0,
   allowed: 0,
   skipped: 0,
@@ -141,7 +118,8 @@ const stats = {
   exemptedOwner: 0,
   exemptedName: 0,
   allowedWithUnread: 0,
-};
+});
+const stats = { ...EMPTY_STATS };
 
 function clampNum(raw, fallback, min, max) {
   const n = Number(raw);
@@ -183,18 +161,21 @@ function readCurveConfigFromDisk(filePath = CURVE_CONFIG_FILE) {
   }
 }
 
+function writeJsonAtomic(filePath, value) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf8');
+    fs.renameSync(tmp, filePath);
+  } catch (error) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw error;
+  }
+}
+
 function writeCurveConfigToDisk(raw, filePath = CURVE_CONFIG_FILE) {
   const normalized = normalizeCurveParams(raw, DEFAULT_CURVE_CONFIG);
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(normalized, null, 2), 'utf8');
-  try {
-    fs.renameSync(tmp, filePath);
-  } catch {
-    fs.copyFileSync(tmp, filePath);
-    try { fs.unlinkSync(tmp); } catch {}
-  }
+  writeJsonAtomic(filePath, normalized);
   try {
     const st = fs.statSync(filePath);
     curveFileCache = { mtimeMs: st.mtimeMs, size: st.size, data: normalized };
@@ -223,40 +204,38 @@ export function writeCustomPresetsToDisk(list, filePath = PRESETS_FILE) {
     normalized.push(item);
     if (normalized.length >= MAX_CUSTOM_PRESETS) break;
   }
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ version: 1, presets: normalized }, null, 2), 'utf8');
-  try {
-    fs.renameSync(tmp, filePath);
-  } catch {
-    fs.copyFileSync(tmp, filePath);
-    try { fs.unlinkSync(tmp); } catch {}
-  }
+  writeJsonAtomic(filePath, { version: 1, presets: normalized });
   return normalized;
 }
 
 export function readCustomPresetsFromDisk(filePath = PRESETS_FILE) {
+  let raw;
   try {
-    if (!filePath) return [];
-    if (!fs.existsSync(filePath)) {
-      return writeCustomPresetsToDisk(INITIAL_CUSTOM_PRESETS, filePath);
-    }
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw);
-    const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.presets) ? parsed.presets : []);
-    const out = [];
-    const seenIds = new Set();
-    for (let i = 0; i < arr.length; i += 1) {
-      const item = normalizeCustomPresetEntry(arr[i], i);
-      if (!item || seenIds.has(item.id)) continue;
-      seenIds.add(item.id);
-      out.push(item);
-      if (out.length >= MAX_CUSTOM_PRESETS) break;
-    }
-    return out;
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw new Error('预设文件读取失败，已暂停修改。请检查文件权限。');
+  }
+  try {
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    const list = Array.isArray(parsed) ? parsed : parsed.presets;
+    if (parsed.version !== undefined && parsed.version !== 1) throw new Error();
+    if (!Array.isArray(list) || list.length > MAX_CUSTOM_PRESETS) throw new Error();
+    const ids = new Set();
+    return list.map((value, i) => {
+      if (typeof value?.name !== 'string') throw new Error();
+      const params = Object.hasOwn(value, 'params') ? value.params : value;
+      if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error();
+      for (const key of Object.keys(DEFAULT_CURVE_CONFIG)) {
+        if (Object.hasOwn(params, key) && !Number.isFinite(params[key])) throw new Error();
+      }
+      const item = normalizeCustomPresetEntry(value, i);
+      if (!item || ids.has(item.id)) throw new Error();
+      ids.add(item.id);
+      return item;
+    });
   } catch {
-    return [];
+    throw new Error('预设文件解析失败，已保留原文件。请先修复再保存或删除。');
   }
 }
 
@@ -289,11 +268,10 @@ export function deleteCustomPreset(id, filePath = PRESETS_FILE) {
 export function isSubstantiveUnreadText(rawText) {
   let s = String(rawText || '').trim();
   if (!s) return false;
-  if (/\[拍一拍\]/.test(s)) return false;
-  // Strip media / sticker / CQ placeholders
-  s = s.replace(/\[(?:CQ:[^\]]+|表情:[^\]]+|动画表情[^\]]*|图片[^\]]*|语音[^\]]*|视频[^\]]*|文件[^\]]*|引用[^\]]*|卡片[^\]]*|分享[^\]]*|合并转发[^\]]*|转发消息[^\]]*|红包[^\]]*|位置[^\]]*|音乐[^\]]*|未知[^\]]*)\]/gi, ' ');
-  // Strip leading @mentions like "@名字 "
-  s = s.replace(/@\S+/g, ' ');
+  if (!/[\r\n]/.test(s) && /你[，。！]?$/.test(s) && extractPokeActorFromText(s)) return false;
+  s = s.replace(/\[(?:拍一拍|CQ:[^\]]+|表情(?::[^\]]*)?|表情包[^\]]*|动画表情[^\]]*|图片[^\]]*|语音[^\]]*|视频[^\]]*|文件[^\]]*|引用[^\]]*|卡片[^\]]*|分享[^\]]*|合并转发[^\]]*|转发消息[^\]]*|转发|红包[^\]]*|位置[^\]]*|音乐[^\]]*|未知[^\]]*)\]/gi, ' ');
+  // 数字提及可能紧贴中文正文，不能把整段非空白字符一并删掉。
+  s = s.replace(/@\d+|@(?!\d)\S+/gu, ' ');
   // Keep only letters, digits, CJK ideographs
   const cleaned = s.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase();
   if (cleaned.length < 2) return false;
@@ -306,35 +284,15 @@ export function isSubstantiveUnreadText(rawText) {
   return true;
 }
 
-function hasActorSubstantiveUnreadFromDiskOrText(sessionKey, { actorId = '', actorNameLower = '', recentUserText = '' } = {}, stateFile = SOCIAL_V2_STATE_FILE) {
-  const uidStr = String(actorId || '').trim();
-  const parsed = readSocialV2JsonCached(stateFile);
-  const unread = parsed?.conversations?.[sessionKey]?.unread;
-  if (Array.isArray(unread) && unread.length > 0) {
-    for (const m of unread) {
-      if (!m || m.isSelf || m.recalled || m.kind === 'poke') continue;
-      const mUid = m.userId != null ? String(m.userId).trim() : '';
-      const mSender = String(m.sender || '').trim().toLowerCase();
-      const matched = (uidStr && uidStr !== 'unknown' && mUid && mUid === uidStr)
-        || (actorNameLower && mSender && mSender === actorNameLower);
-      if (!matched) continue;
-      if (isSubstantiveUnreadText(m.plain || m.text || '')) return true;
-    }
-  }
-  // Fallback: inspect recentUserText lines ("sender: content") in case social-v2.json flush lagged
-  if (actorNameLower && recentUserText) {
-    const lines = String(recentUserText).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    for (const line of lines) {
-      if (line.includes('[拍一拍]')) continue;
-      const m = /^([^:：]{1,40})[:：]\s*(.+)$/.exec(line);
-      if (!m) continue;
-      const lineSender = m[1].replace(/^\[[^\]]+\]\s*/, '').trim().toLowerCase();
-      if (lineSender === actorNameLower && isSubstantiveUnreadText(m[2])) {
-        return true;
-      }
-    }
-  }
-  return false;
+function hasActorSubstantiveUnread(unread, uid, nameLower) {
+  return unread.some(m => {
+    if (!m || m.isSelf || m.recalled || isPokeEvent(m)) return false;
+    const otherId = String(m.userId ?? '').trim();
+    const matches = uid && otherId
+      ? uid === otherId
+      : nameLower && String(m.sender || '').trim().toLowerCase() === nameLower;
+    return matches && isSubstantiveUnreadText(m.plain || m.text);
+  });
 }
 
 function normalizeConfig(config = {}, { preferExplicitCurve = false } = {}) {
@@ -342,8 +300,8 @@ function normalizeConfig(config = {}, { preferExplicitCurve = false } = {}) {
   const curveSource = diskCurve
     ? diskCurve
     : normalizeCurveParams(config, DEFAULT_CURVE_CONFIG);
-  const userCooldownSec = clampNum(config?.userCooldownSec, 180, 0, 3600);
-  const groupCooldownSec = clampNum(config?.groupCooldownSec, 300, 0, 3600);
+  const userCooldownSec = Math.round(clampNum(config?.userCooldownSec, 180, 0, 3600));
+  const groupCooldownSec = Math.round(clampNum(config?.groupCooldownSec, 300, 0, 3600));
   const allowWithUnreadMessages = config?.allowWithUnreadMessages !== false;
   const firstPokeBackEnabled = config?.firstPokeBackEnabled === true;
   const firstPokeBackCooldownMin = Math.round(clampNum(config?.firstPokeBackCooldownMin, 30, 1, 1440));
@@ -382,248 +340,260 @@ function isGroupSessionKey(sessionKey) {
 }
 
 function extractPokeActorFromText(recentUserText) {
-  const raw = String(recentUserText || '').trim();
-  if (!raw) return '';
-  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lines = String(recentUserText || '').split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const line = lines[i];
-    const idx = line.lastIndexOf('[拍一拍]');
-    if (idx < 0) continue;
-    const after = line.slice(idx + '[拍一拍]'.length).trim();
-    const m = /^(.+?)\s+(?:拍了拍|戳了戳|拍了|戳了|拍拍|戳戳)\b/.exec(after);
-    if (m && m[1]) return m[1].trim();
-    const fallback = after.split(/\s+/)[0];
-    if (fallback) return fallback.trim();
+    // 宿主格式为「[拍一拍] 昵称 动作 目标 [后缀]」。中文动词与空格之间没有 \b。
+    const match = /^\[拍一拍\]\s+(.+?)\s+(?:拍了拍|戳了戳|拍了|戳了|拍拍|戳戳)\s*你(?=\s|$|[，。！])/.exec(lines[i].trim());
+    if (match) return match[1].trim();
   }
   return '';
 }
 
-function readSocialV2JsonCached(stateFile = SOCIAL_V2_STATE_FILE) {
+function readConversation(sessionKey) {
   try {
-    if (!stateFile || !fs.existsSync(stateFile)) return null;
-    const st = fs.statSync(stateFile);
-    if (
-      diskStateCache.parsed
-      && diskStateCache.mtimeMs === st.mtimeMs
-      && diskStateCache.size === st.size
-    ) {
-      return diskStateCache.parsed;
+    const st = fs.statSync(SOCIAL_V2_STATE_FILE, { throwIfNoEntry: false });
+    if (!st) {
+      diskStateCache = null;
+      return null;
     }
-    const raw = fs.readFileSync(stateFile, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw);
-    diskStateCache = { mtimeMs: st.mtimeMs, size: st.size, parsed };
-    return parsed;
+    const stamp = [st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':');
+    if (stamp !== diskStateCache?.stamp) {
+      const raw = fs.readFileSync(SOCIAL_V2_STATE_FILE, 'utf8').replace(/^\uFEFF/, '');
+      diskStateCache = { stamp, conversations: JSON.parse(raw)?.conversations };
+    }
+    return diskStateCache.conversations?.[sessionKey];
   } catch {
+    diskStateCache = null;
     return null;
   }
 }
 
-function readLatestPokeMetaFromDisk(sessionKey, stateFile = SOCIAL_V2_STATE_FILE) {
-  const parsed = readSocialV2JsonCached(stateFile);
-  const conv = parsed?.conversations?.[sessionKey];
-  if (!conv || typeof conv !== 'object') return null;
+function isPokeEvent(m) {
+  return m?.kind === 'poke' || m?.isPoke === true;
+}
 
-  const pools = [
-    ...(Array.isArray(conv.recentMessages) ? conv.recentMessages : []),
-    ...(Array.isArray(conv.unread) ? conv.unread : []),
-  ];
-  let ownerNames = cachedOwnerNamesByGroup.get(sessionKey);
-  if (!ownerNames) {
-    ownerNames = new Set();
-    cachedOwnerNamesByGroup.set(sessionKey, ownerNames);
-    pruneMapCapacity(cachedOwnerNamesByGroup, MAX_GROUPS);
-  }
-  for (const m of pools) {
-    if (!m) continue;
-    if (m.isOwner === true && m.sender) {
-      ownerNames.add(String(m.sender).trim().toLowerCase());
-    }
-    if (m.sender && m.userId != null) {
-      rememberGroupActorId(sessionKey, m.sender, m.userId);
-    }
-  }
+function isIncomingPoke(m) {
+  return isPokeEvent(m) && !m.isSelf && !m.recalled && m.poke?.targetIsSelf !== false;
+}
 
-  const searchOrder = [
-    ...(Array.isArray(conv.unread) ? [...conv.unread].reverse() : []),
-    ...(Array.isArray(conv.recentMessages) ? [...conv.recentMessages].reverse() : []),
-  ];
-  for (const m of searchOrder) {
-    if (m && m.kind === 'poke') {
-      return {
-        isOwner: m.isOwner === true,
-        userId: m.userId != null ? String(m.userId).trim() : '',
-        sender: m.sender ? String(m.sender).trim() : '',
-        time: Number(m.time) || 0,
-      };
-    }
-  }
-  return null;
+// 仅凭总条数相等无法确认是同一批未读。按宿主生成摘要的顺序再核对一次。
+function matchesUnreadSummary(unread, ctx) {
+  if (unread.length !== Number(ctx.unreadCount)) return false;
+  const summary = unread.filter(m => m && !m.isSelf).slice(-3)
+    .map(m => String(m.plain || m.text || '').trim()).filter(Boolean).join('\n').slice(0, 300);
+  return summary === ctx.recentUserText;
+}
+
+function resolvePokeActor(ctx, deps, nowMs) {
+  const { sessionKey, recentUserText = '' } = ctx;
+  const conv = deps.readPokeMeta ? null : readConversation(sessionKey);
+  const unread = Array.isArray(conv?.unread) ? conv.unread : [];
+  const recent = Array.isArray(conv?.recentMessages) ? conv.recentMessages : [];
+  const hasUnreadPoke = unread.some(isPokeEvent);
+  const source = hasUnreadPoke ? unread : recent;
+  const meta = deps.readPokeMeta
+    ? deps.readPokeMeta(sessionKey)
+    : source.findLast(isIncomingPoke);
+  if (meta && (meta.isSelf || meta.recalled || meta.poke?.targetIsSelf === false)) return null;
+  // 不能让文本兜底把明确排除的事件重新认作对机器人的戳。
+  const lines = String(recentUserText || '').split('\n');
+  const isFresh = m => Math.abs(nowMs - Number(m.time)) <= POKE_META_FRESHNESS_MS;
+  const excluded = source.filter(m => isPokeEvent(m) && !isIncomingPoke(m) && isFresh(m));
+  const eligibleText = excluded.length ? lines.filter(line =>
+    !excluded.some(m => (m.plain || m.text) === line)).join('\n') : recentUserText;
+  const parsedName = extractPokeActorFromText(eligibleText);
+  const diskName = String(meta?.sender || '').trim();
+  const fresh = meta && ((deps.readPokeMeta && meta.time == null) || isFresh(meta));
+  const sameActor = parsedName
+    ? !diskName || diskName.toLowerCase() === parsedName.toLowerCase()
+    : !recentUserText || Boolean(meta?.plain && eligibleText.split('\n').includes(meta.plain));
+  const matched = fresh && sameActor;
+  const uid = matched ? String(meta.userId ?? '').trim() : '';
+  const name = (matched && diskName) || parsedName;
+  if (!name && !uid) return null;
+  const lower = name.toLowerCase();
+  // 昵称只是临时桶，不能据此迁移已有 UID 的冷却或恢复角色权限。
+  const actorKey = uid ? 'uid:' + uid : 'name:' + lower;
+  const current = matched && hasUnreadPoke && matchesUnreadSummary(unread, ctx);
+  return { uid, name, lower, actorKey, isOwner: matched && meta.isOwner === true,
+    unread: current ? unread : [] };
 }
 
 function pruneWindow(arr, nowMs, windowMs) {
-  if (!Array.isArray(arr) || arr.length === 0) return [];
-  const cutoff = nowMs - windowMs;
-  let firstValid = 0;
-  while (firstValid < arr.length && arr[firstValid] <= cutoff) {
-    firstValid += 1;
-  }
-  return firstValid > 0 ? arr.slice(firstValid) : arr;
+  if (!arr?.length) return [];
+  let start = 0;
+  let end = arr.length;
+  while (start < end && arr[start] <= nowMs - windowMs) start++;
+  while (end > start && arr[end - 1] > nowMs) end--;
+  return start === 0 && end === arr.length ? arr : arr.slice(start, end);
 }
 
-function pruneMapCapacity(map, maxSize) {
-  if (map.size <= maxSize) return;
-  const keys = [...map.keys()];
-  const removeCount = map.size - Math.floor(maxSize * 0.8);
-  for (let i = 0; i < removeCount && i < keys.length; i += 1) {
-    map.delete(keys[i]);
+function countWindow(arr, nowMs, windowMs) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid] <= nowMs - windowMs) lo = mid + 1;
+    else hi = mid;
   }
+  return arr.length - lo;
 }
 
-function serializeRuntimeState(nowMs = Date.now()) {
-  const cutoff = nowMs - MAX_PERSIST_WINDOW_MS;
-  const gPokes = {};
-  for (const [k, arr] of groupPokeTimes.entries()) {
-    const valid = pruneWindow(arr, nowMs, MAX_PERSIST_WINDOW_MS);
-    if (valid.length > 0) gPokes[k] = valid;
-  }
-  const uPokes = {};
-  for (const [k, arr] of userPokeTimes.entries()) {
-    const valid = pruneWindow(arr, nowMs, MAX_PERSIST_WINDOW_MS);
-    if (valid.length > 0) uPokes[k] = valid;
-  }
-  const gCd = {};
-  for (const [k, until] of groupCooldownUntil.entries()) {
-    if (until > nowMs) gCd[k] = until;
-  }
-  const uCd = {};
-  for (const [k, until] of userCooldownUntil.entries()) {
-    if (until > nowMs) uCd[k] = until;
-  }
-  const gAnn = {};
-  for (const [k, ts] of groupLastUserAnnounceAt.entries()) {
-    if (ts > cutoff) gAnn[k] = ts;
-  }
-  const pbCutoff = nowMs - MAX_POKEBACK_PERSIST_MS;
-  const uPb = {};
-  for (const [k, ts] of userLastPokeBackAt.entries()) {
-    if (ts > pbCutoff) uPb[k] = ts;
+function rememberWindow(map, key, value, max) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > max) map.delete(map.keys().next().value);
+}
+
+function expire(map, cutoff) {
+  for (const [key, value] of map) if (value <= cutoff) map.delete(key);
+}
+
+function expireDeadlines(nowMs) {
+  expire(groupCooldownUntil, nowMs);
+  expire(userCooldownUntil, nowMs);
+  expire(groupLastUserAnnounceAt, nowMs - USER_ANNOUNCE_COOLDOWN_MS);
+  expire(userLastPokeBackAt, nowMs - MAX_POKEBACK_PERSIST_MS);
+}
+
+function serializeRuntimeState(nowMs) {
+  expireDeadlines(nowMs);
+  const groupPokeTimes = {}, userPokeTimes = {};
+  for (const [sk, bucket] of windows) {
+    bucket.group = pruneWindow(bucket.group, nowMs, MAX_PERSIST_WINDOW_MS);
+    if (!bucket.group.length) {
+      windows.delete(sk);
+      continue;
+    }
+    groupPokeTimes[sk] = bucket.group;
+    for (const [actor, times] of bucket.users) {
+      const valid = pruneWindow(times, nowMs, MAX_PERSIST_WINDOW_MS);
+      if (!valid.length) {
+        bucket.users.delete(actor);
+        continue;
+      }
+      bucket.users.set(actor, valid);
+      userPokeTimes[sk + '::' + actor] = valid;
+    }
   }
   return {
-    version: 1,
-    updatedAt: nowMs,
-    stats: { ...stats },
-    recentLogs: recentLogs.slice(0, MAX_RECENT_LOGS),
-    groupPokeTimes: gPokes,
-    userPokeTimes: uPokes,
-    groupCooldownUntil: gCd,
-    userCooldownUntil: uCd,
-    groupLastUserAnnounceAt: gAnn,
-    userLastPokeBackAt: uPb,
+    version: 2, updatedAt: nowMs, stats, recentLogs, groupPokeTimes, userPokeTimes,
+    groupCooldownUntil: Object.fromEntries(groupCooldownUntil),
+    userCooldownUntil: Object.fromEntries(userCooldownUntil),
+    groupLastUserAnnounceAt: Object.fromEntries(groupLastUserAnnounceAt),
+    userLastPokeBackAt: Object.fromEntries(userLastPokeBackAt),
   };
 }
 
-export function flushPersistedState(filePath = RUNTIME_STATE_FILE, nowMs = Date.now()) {
-  if (persistTimer) {
-    clearTimeout(persistTimer);
-    persistTimer = null;
-  }
+export function flushPersistedState(filePath = RUNTIME_STATE_FILE, nowMs = Date.now(), { reset = false } = {}) {
+  clearTimeout(persistTimer);
+  persistTimer = null;
   try {
-    const dir = path.dirname(filePath);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(serializeRuntimeState(nowMs), null, 2), 'utf8');
-    try {
-      fs.renameSync(tmp, filePath);
-    } catch {
-      fs.copyFileSync(tmp, filePath);
-      try { fs.unlinkSync(tmp); } catch {}
-    }
+    const snapshot = reset
+      ? { version: 2, updatedAt: nowMs, stats: EMPTY_STATS, recentLogs: [],
+        groupPokeTimes: {}, userPokeTimes: {}, groupCooldownUntil: {}, userCooldownUntil: {},
+        groupLastUserAnnounceAt: {}, userLastPokeBackAt: {} }
+      : serializeRuntimeState(nowMs);
+    writeJsonAtomic(filePath, snapshot);
+    persistenceError = '';
     return true;
-  } catch {
+  } catch (error) {
+    persistenceError = '节流状态保存失败' + (error.code ? '（' + error.code + '）' : '') +
+      '。内存状态仍有效，重启后可能丢失变更。请检查存储空间和写入权限。';
     return false;
   }
 }
 
-function schedulePersistState(filePath = RUNTIME_STATE_FILE) {
+function schedulePersistState() {
   if (persistTimer) return;
   persistTimer = setTimeout(() => {
     persistTimer = null;
-    flushPersistedState(filePath);
+    if (!flushPersistedState()) console.warn('[poke-guard]', persistenceError);
   }, PERSIST_DEBOUNCE_MS);
-  if (typeof persistTimer.unref === 'function') persistTimer.unref();
+  persistTimer.unref?.();
+}
+
+function persistCriticalState(nowMs) {
+  if (persistSuspended) return true;
+  if (flushPersistedState(RUNTIME_STATE_FILE, nowMs)) return true;
+  schedulePersistState(); // 瞬时失败再尝试一次，持续失败通过面板告警。
+  return false;
+}
+
+function restoreActorKey(key, version) {
+  const sep = key.indexOf('::');
+  if (sep < 1 || !isGroupSessionKey(key.slice(0, sep))) return null;
+  const actor = key.slice(sep + 2);
+  if (version === 2) return /^(?:name|uid):.+$/.test(actor) ? key : null;
+  // v1 的纯数字键可能是昵称，也可能是 UID，不能安全归属给任何一个人。
+  if (!actor || actor === 'unknown' || /^\d+$/.test(actor)) return null;
+  return key.slice(0, sep + 2) + 'name:' + actor;
 }
 
 export function loadPersistedState(filePath = RUNTIME_STATE_FILE, nowMs = Date.now()) {
   try {
     if (!filePath || !fs.existsSync(filePath)) return false;
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+        ![1, 2].includes(parsed.version ?? 1)) throw new Error('invalid state');
 
-    if (parsed.stats && typeof parsed.stats === 'object') {
-      for (const k of Object.keys(stats)) {
-        const n = Number(parsed.stats[k]);
-        if (Number.isFinite(n) && n >= 0) stats[k] = Math.floor(n);
-      }
+    const history = arr => Array.isArray(arr)
+      ? arr.filter(ts => Number.isSafeInteger(ts) && ts > 0 && ts > nowMs - MAX_PERSIST_WINDOW_MS && ts <= nowMs)
+        .sort((a, b) => a - b) : [];
+    resetInternalState();
+    for (const k of Object.keys(stats)) {
+      const n = parsed.stats?.[k];
+      if (Number.isSafeInteger(n) && n >= 0) stats[k] = n;
     }
     if (Array.isArray(parsed.recentLogs)) {
-      recentLogs.length = 0;
-      for (const item of parsed.recentLogs.slice(0, MAX_RECENT_LOGS)) {
-        if (item && typeof item === 'object') recentLogs.push(item);
+      for (const row of parsed.recentLogs.slice(0, MAX_RECENT_LOGS)) {
+        if (!Number.isSafeInteger(row?.ts) || row.ts <= 0 || row.ts > nowMs) continue;
+        if (row.verdict === 'pokeback' && !String(row.reason).includes('请求回戳')) {
+          row.reason = '曾请求回戳（旧记录）';
+        }
+        recentLogs.push(row);
       }
     }
-    if (parsed.groupPokeTimes && typeof parsed.groupPokeTimes === 'object') {
-      for (const [k, arr] of Object.entries(parsed.groupPokeTimes)) {
-        const valid = pruneWindow(Array.isArray(arr) ? arr.filter((x) => Number.isFinite(Number(x))).map(Number) : [], nowMs, MAX_PERSIST_WINDOW_MS);
-        if (valid.length > 0) groupPokeTimes.set(k, valid);
-      }
+    for (const [sk, arr] of Object.entries(parsed.groupPokeTimes || {})) {
+      if (!isGroupSessionKey(sk)) continue;
+      const group = history(arr);
+      if (group.length) rememberWindow(windows, sk, { group, users: new Map() }, MAX_GROUPS);
     }
-    if (parsed.userPokeTimes && typeof parsed.userPokeTimes === 'object') {
-      for (const [k, arr] of Object.entries(parsed.userPokeTimes)) {
-        const valid = pruneWindow(Array.isArray(arr) ? arr.filter((x) => Number.isFinite(Number(x))).map(Number) : [], nowMs, MAX_PERSIST_WINDOW_MS);
-        if (valid.length > 0) userPokeTimes.set(k, valid);
-      }
+    for (const [key, arr] of Object.entries(parsed.userPokeTimes || {})) {
+      const normalized = restoreActorKey(key, parsed.version);
+      if (!normalized) continue;
+      const sep = normalized.indexOf('::');
+      const bucket = windows.get(normalized.slice(0, sep));
+      if (!bucket) continue;
+      const valid = history(arr);
+      if (valid.length) rememberWindow(bucket.users, normalized.slice(sep + 2), valid, MAX_USERS_PER_GROUP);
     }
-    if (parsed.groupCooldownUntil && typeof parsed.groupCooldownUntil === 'object') {
-      for (const [k, v] of Object.entries(parsed.groupCooldownUntil)) {
-        const n = Number(v);
-        if (Number.isFinite(n) && n > nowMs) groupCooldownUntil.set(k, n);
+    const restoreTimes = (source, map, personal, min, max) => {
+      for (const [k, ts] of Object.entries(source || {})) {
+        if (!Number.isSafeInteger(ts) || ts <= min || ts > max) continue;
+        const key = personal ? restoreActorKey(k, parsed.version) : isGroupSessionKey(k) && k;
+        if (key) map.set(key, ts);
       }
-    }
-    if (parsed.userCooldownUntil && typeof parsed.userCooldownUntil === 'object') {
-      for (const [k, v] of Object.entries(parsed.userCooldownUntil)) {
-        const n = Number(v);
-        if (Number.isFinite(n) && n > nowMs) userCooldownUntil.set(k, n);
-      }
-    }
-    if (parsed.groupLastUserAnnounceAt && typeof parsed.groupLastUserAnnounceAt === 'object') {
-      const cutoff = nowMs - MAX_PERSIST_WINDOW_MS;
-      for (const [k, v] of Object.entries(parsed.groupLastUserAnnounceAt)) {
-        const n = Number(v);
-        if (Number.isFinite(n) && n > cutoff) groupLastUserAnnounceAt.set(k, n);
-      }
-    }
-    if (parsed.userLastPokeBackAt && typeof parsed.userLastPokeBackAt === 'object') {
-      const pbCutoff = nowMs - MAX_POKEBACK_PERSIST_MS;
-      for (const [k, v] of Object.entries(parsed.userLastPokeBackAt)) {
-        const n = Number(v);
-        if (Number.isFinite(n) && n > pbCutoff) userLastPokeBackAt.set(k, n);
-      }
-    }
+    };
+    restoreTimes(parsed.groupCooldownUntil, groupCooldownUntil, false, nowMs, nowMs + MAX_COOLDOWN_MS);
+    restoreTimes(parsed.userCooldownUntil, userCooldownUntil, true, nowMs, nowMs + MAX_COOLDOWN_MS);
+    restoreTimes(parsed.groupLastUserAnnounceAt, groupLastUserAnnounceAt, false, nowMs - USER_ANNOUNCE_COOLDOWN_MS, nowMs);
+    restoreTimes(parsed.userLastPokeBackAt, userLastPokeBackAt, true, nowMs - MAX_POKEBACK_PERSIST_MS, nowMs);
+    persistenceError = '';
     return true;
   } catch {
+    persistenceError = '节流状态读取失败，请检查状态文件。';
     return false;
   }
 }
 
 loadPersistedState();
 
-function pushLog(entry, { persist = true } = {}) {
+function pushLog(entry, critical = false) {
   recentLogs.unshift(entry);
-  if (recentLogs.length > MAX_RECENT_LOGS) {
-    recentLogs.length = MAX_RECENT_LOGS;
-  }
-  if (persist && !persistSuspended) schedulePersistState();
+  if (recentLogs.length > MAX_RECENT_LOGS) recentLogs.length = MAX_RECENT_LOGS;
+  if (persistSuspended) return;
+  if (critical) persistCriticalState(entry.ts);
+  else schedulePersistState();
 }
 
 function formatTime(ts) {
@@ -637,22 +607,24 @@ function formatPct(p) {
 }
 
 export function resetInternalState({ persist = false } = {}) {
+  // 先提交空快照。写入失败时不解除任何人的冷却，也不丢掉内存统计。
+  if (persist && !flushPersistedState(RUNTIME_STATE_FILE, Date.now(), { reset: true })) {
+    schedulePersistState();
+    return false;
+  }
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
-  groupPokeTimes.clear();
-  userPokeTimes.clear();
+  windows.clear();
   groupCooldownUntil.clear();
   userCooldownUntil.clear();
   groupLastUserAnnounceAt.clear();
   userLastPokeBackAt.clear();
-  cachedOwnerNamesByGroup.clear();
-  cachedUserIdByGroupAndName.clear();
-  diskStateCache = { mtimeMs: 0, size: -1, parsed: null };
+  diskStateCache = null;
   recentLogs.length = 0;
-  for (const k of Object.keys(stats)) stats[k] = 0;
-  if (persist) flushPersistedState();
+  Object.assign(stats, EMPTY_STATS);
+  return true;
 }
 
 export function evaluatePokeWake(ctx = {}, deps = {}) {
@@ -667,327 +639,185 @@ export function evaluatePokeWake(ctx = {}, deps = {}) {
   }
 }
 
-function evaluatePokeWakeInner(ctx = {}, deps = {}) {
-  const {
-    sessionKey = '',
-    reason = '',
-    unreadCount = 0,
-    isOwnerSession = false,
-    recentUserText = '',
-    config = {},
-  } = ctx;
+// 同一函数也随面板脚本发给沙箱。只接收判定前计数，不依赖外部状态。
+export function decidePokeStep(cfg, u, g, {
+  hasUnread = false, requestReady = true, announceReady = true,
+} = {}) {
+  const group = cfg.baseProbability * Math.pow(cfg.groupDecayFactor, g);
+  const groupProb = Number(group.toFixed(12));
+  const probability = Number((group * Math.pow(cfg.userDecayFactor, u)).toFixed(12));
+  const cooldown = cfg.groupCooldownSec > 0 && groupProb <= cfg.cooldownThreshold ? 'group'
+    : cfg.userCooldownSec > 0 && probability <= cfg.cooldownThreshold ? 'user' : '';
+  const allowUnread = cfg.allowWithUnreadMessages && hasUnread;
+  const requestPoke = !cooldown && cfg.firstPokeBackEnabled && !hasUnread && u === 0
+    && requestReady && g <= cfg.firstPokeBackMaxGroupPokes;
+  const announce = !allowUnread && (cooldown === 'group'
+    ? cfg.announceGroupCooldown : cooldown === 'user' && cfg.announceUserCooldown && announceReady);
+  const chance = allowUnread || announce ? 1 : cooldown || requestPoke ? 0 : probability;
+  return { groupProb, probability, cooldown, allowUnread, requestPoke, announce, chance };
+}
 
-  if (String(reason || '').toLowerCase() !== 'poke') {
+// 同一窗口内连续纯戳，不跨越已有冷却截止。跟风者沿用前一个人的群计数。
+export function simulatePokeCurves(cfg) {
+  function series(limit, distinct, g = 0, announced = false) {
+    const points = [];
+    let stopped = '', firstCooldown = null;
+    for (let k = 1; k <= limit; k++) {
+      if (stopped) {
+        points.push({ x: k, y: 0, label: stopped + '冷却中' });
+        continue;
+      }
+      const step = decidePokeStep(cfg, distinct ? 0 : k - 1, g, { announceReady: !announced });
+      g++;
+      const scope = step.cooldown === 'group' ? '全群' : '个人';
+      const label = step.requestPoke ? '请求回戳' : step.cooldown
+        ? scope + '冷却' + (step.announce ? '，请求吐槽' : '') : '';
+      points.push({ x: k, y: step.chance, label, probability: step.probability });
+      if (step.cooldown) {
+        firstCooldown ??= { at: k, scope };
+        if (step.announce && step.cooldown === 'user') announced = true;
+        if (!distinct || step.cooldown === 'group') stopped = scope;
+      }
+    }
+    return { points, firstCooldown, g, announced };
+  }
+  const solo = series(12, false);
+  const follower = solo.firstCooldown?.scope === '个人' ? series(6, false, solo.g, solo.announced) : null;
+  return { solo, follower, group: series(12, true) };
+}
+
+function clearDisabledCooldowns(cfg, nowMs) {
+  let changed = false;
+  if (cfg.groupCooldownSec === 0 && groupCooldownUntil.size) {
+    groupCooldownUntil.clear();
+    changed = true;
+  }
+  if (cfg.userCooldownSec === 0 && userCooldownUntil.size) {
+    userCooldownUntil.clear();
+    changed = true;
+  }
+  return !changed || persistCriticalState(nowMs);
+}
+
+function evaluatePokeWakeInner(ctx, deps) {
+  const { sessionKey, reason, unreadCount = 0, recentUserText = '', config = {} } = ctx;
+  if (String(reason || '').toLowerCase() !== 'poke' || ctx.isOwnerSession || !isGroupSessionKey(sessionKey)) {
     return { skip: false };
   }
-  if (isOwnerSession || !isGroupSessionKey(sessionKey)) {
-    return { skip: false };
-  }
-
   const nowMs = typeof deps.now === 'function' ? deps.now() : Date.now();
-  const rand = typeof deps.random === 'function' ? deps.random() : Math.random();
-  const hasExplicitCurve = Boolean(
-    deps.ignoreCurveFile === true
-    || (config && (
-      Object.hasOwn(config, 'baseProbability')
-      || Object.hasOwn(config, 'userDecayFactor')
-      || Object.hasOwn(config, 'groupDecayFactor')
-      || Object.hasOwn(config, 'cooldownThreshold')
-      || Object.hasOwn(config, 'decayWindowMin')
-    ) && deps.now)
-  );
-  const cfg = normalizeConfig(config, { preferExplicitCurve: hasExplicitCurve });
-  const windowMs = cfg.decayWindowMin * 60 * 1000;
-  const exemptSet = parseExemptSet(cfg.exemptNames);
-
-  // Resolve actor metadata with staleness & actor-name consistency guard
-  const rawDiskMeta = typeof deps.readPokeMeta === 'function'
-    ? deps.readPokeMeta(sessionKey)
-    : readLatestPokeMetaFromDisk(sessionKey);
-  const textActor = extractPokeActorFromText(recentUserText);
-  const diskFresh = Boolean(
-    rawDiskMeta
-    && (!rawDiskMeta.time || Math.abs(nowMs - rawDiskMeta.time) <= POKE_META_FRESHNESS_MS)
-  );
-  const diskMatchesText = Boolean(
-    rawDiskMeta
-    && (!textActor || !rawDiskMeta.sender || rawDiskMeta.sender.toLowerCase() === textActor.toLowerCase())
-  );
-  const diskMeta = (diskFresh && diskMatchesText) ? rawDiskMeta : null;
-
-  const actorName = diskMeta?.sender || textActor || '';
-  const actorNameLower = actorName.toLowerCase();
-  if (diskMeta?.userId && actorNameLower) {
-    rememberGroupActorId(sessionKey, actorNameLower, diskMeta.userId);
-  }
-  const cachedUid = actorNameLower
-    ? (cachedUserIdByGroupAndName.get(sessionKey)?.get(actorNameLower) || '')
-    : '';
-  const actorId = diskMeta?.userId || cachedUid || actorNameLower || 'unknown';
-  const userMapKey = `${sessionKey}::${actorId}`;
-
-  // Merge any prior fallback-nickname bucket into canonical userId bucket so u never splits
-  if (actorNameLower && actorId.toLowerCase() !== actorNameLower) {
-    const aliasKey = `${sessionKey}::${actorNameLower}`;
-    const aliasTimes = userPokeTimes.get(aliasKey);
-    if (Array.isArray(aliasTimes) && aliasTimes.length > 0) {
-      const merged = [...(userPokeTimes.get(userMapKey) || []), ...aliasTimes].sort((a, b) => a - b);
-      userPokeTimes.set(userMapKey, merged);
-      userPokeTimes.delete(aliasKey);
-    }
-    const aliasCd = userCooldownUntil.get(aliasKey) || 0;
-    if (aliasCd > 0) {
-      const curCd = userCooldownUntil.get(userMapKey) || 0;
-      if (aliasCd > curCd) userCooldownUntil.set(userMapKey, aliasCd);
-      userCooldownUntil.delete(aliasKey);
-    }
-    const aliasPb = userLastPokeBackAt.get(aliasKey) || 0;
-    if (aliasPb > 0) {
-      const curPb = userLastPokeBackAt.get(userMapKey) || 0;
-      if (aliasPb > curPb) userLastPokeBackAt.set(userMapKey, aliasPb);
-      userLastPokeBackAt.delete(aliasKey);
-    }
+  const actor = resolvePokeActor(ctx, deps, nowMs);
+  if (!actor) return { skip: false };
+  const preferExplicitCurve = deps.ignoreCurveFile === true ||
+    (typeof deps.now === 'function' && Object.keys(DEFAULT_CURVE_CONFIG).some(k => Object.hasOwn(config || {}, k)));
+  const cfg = normalizeConfig(config, { preferExplicitCurve });
+  clearDisabledCooldowns(cfg, nowMs);
+  const userMapKey = sessionKey + '::' + actor.actorKey;
+  const base = { ts: nowMs, sessionKey, actor: actor.name || actor.uid };
+  stats.totalGroupPokes++;
+  function finish(verdict, reason, critical = false, extraPrompt = '') {
+    const skip = verdict === 'skip' || verdict === 'pokeback';
+    if (skip) stats.skipped++;
+    else stats.allowed++;
+    pushLog({ ...base, verdict, reason }, critical);
+    if (verdict === 'pokeback') return { skip: true, pokeBack: true };
+    return extraPrompt ? { skip, extraPrompt } : { skip };
   }
 
-  stats.totalGroupPokes += 1;
-
-  // 1. Auto-exempt owner (fresh & matching isOwner flag, fallback to cached owner name in this group)
-  const cachedOwners = cachedOwnerNamesByGroup.get(sessionKey);
-  const isOwnerPoke = Boolean(
-    diskMeta?.isOwner === true
-    || (actorNameLower && cachedOwners && cachedOwners.has(actorNameLower))
-  );
-  if (isOwnerPoke) {
-    stats.allowed += 1;
-    stats.exemptedOwner += 1;
-    pushLog({ ts: nowMs, sessionKey, actor: actorName || actorId, verdict: 'allow', reason: '主人自动豁免' });
-    return { skip: false };
+  if (actor.isOwner) {
+    stats.exemptedOwner++;
+    return finish('allow', '主人自动豁免');
+  }
+  if (actor.lower && parseExemptSet(cfg.exemptNames).has(actor.lower)) {
+    stats.exemptedName++;
+    return finish('allow', '豁免名单直通');
+  }
+  const gUntil = groupCooldownUntil.get(sessionKey) || 0;
+  const uUntil = userCooldownUntil.get(userMapKey) || 0;
+  if (gUntil > nowMs || uUntil > nowMs) {
+    const group = gUntil > nowMs;
+    if (group) stats.skippedGroupCooldown++;
+    else stats.skippedUserCooldown++;
+    const wait = Math.ceil(((group ? gUntil : uUntil) - nowMs) / 1000);
+    return finish('skip', `${group ? '全群' : '个人'}冷却中(剩${wait}s)`);
   }
 
-  // 2. Manual exempt nickname list
-  if (actorNameLower && exemptSet.has(actorNameLower)) {
-    stats.allowed += 1;
-    stats.exemptedName += 1;
-    pushLog({ ts: nowMs, sessionKey, actor: actorName, verdict: 'allow', reason: '豁免名单直通' });
-    return { skip: false };
-  }
-
-  // 3. Active hard cooldown checks (group cooldown first, then user cooldown)
-  // Cooled-down users/groups can NEVER bypass cooldown (even with other unread messages).
-  const gCdUntil = groupCooldownUntil.get(sessionKey) || 0;
-  if (gCdUntil > nowMs) {
-    stats.skipped += 1;
-    stats.skippedGroupCooldown += 1;
-    const waitSec = Math.ceil((gCdUntil - nowMs) / 1000);
-    pushLog({
-      ts: nowMs,
-      sessionKey,
-      actor: actorName || actorId,
-      verdict: 'skip',
-      reason: `全群冷却中(剩${waitSec}s)`,
-    });
-    return { skip: true };
-  }
-
-  const uCdUntil = userCooldownUntil.get(userMapKey) || 0;
-  if (uCdUntil > nowMs) {
-    stats.skipped += 1;
-    stats.skippedUserCooldown += 1;
-    const waitSec = Math.ceil((uCdUntil - nowMs) / 1000);
-    pushLog({
-      ts: nowMs,
-      sessionKey,
-      actor: actorName || actorId,
-      verdict: 'skip',
-      reason: `个人冷却中(剩${waitSec}s)`,
-    });
-    return { skip: true };
-  }
-
-  // 4. Dynamic sliding window decay calculation: P(u, g) = P_base * r_user^u * r_group^g
-  const gArr = pruneWindow(groupPokeTimes.get(sessionKey), nowMs, windowMs);
-  const uArr = pruneWindow(userPokeTimes.get(userMapKey), nowMs, windowMs);
-  const gCount = gArr.length;
-  const uCount = uArr.length;
-
-  const groupOnlyProb = cfg.baseProbability * Math.pow(cfg.groupDecayFactor, gCount);
-  const effectiveProb = groupOnlyProb * Math.pow(cfg.userDecayFactor, uCount);
-
-  // Check if the actor has substantive (non-filler) unread messages in this group.
-  // Only valid when live unreadCount > 1 (otherwise the poke itself is the only unread item,
-  // and any non-poke lines in social-v2.json / recentUserText are stale already-read messages).
-  const hasCompanionUnread = Number(unreadCount) > 1;
-  const actorHasSubstantiveUnread = hasCompanionUnread
-    ? (typeof deps.hasActorSubstantiveUnread === 'function'
-      ? Boolean(deps.hasActorSubstantiveUnread(sessionKey, { actorId, actorName, actorNameLower, recentUserText }))
-      : hasActorSubstantiveUnreadFromDiskOrText(sessionKey, { actorId, actorNameLower, recentUserText }))
-    : false;
-
-  // Record this poke into sliding windows
-  gArr.push(nowMs);
-  groupPokeTimes.set(sessionKey, gArr);
-  if (!actorHasSubstantiveUnread) {
-    uArr.push(nowMs);
-    userPokeTimes.set(userMapKey, uArr);
-  }
-  pruneMapCapacity(groupPokeTimes, MAX_GROUPS);
-  pruneMapCapacity(userPokeTimes, MAX_GROUPS * MAX_USERS_PER_GROUP);
-  const uAfter = uArr.length;
-  const gAfter = gArr.length;
-  const ugTransition = `u:${uCount}→${uAfter},g:${gCount}→${gAfter}`;
-  const spareUNote = actorHasSubstantiveUnread ? ' · 本人未读' : '';
-
-  // 5. Companion unread messages from the poker themselves (e.g. sent message + quick poke):
-  //    allow wake ONLY when this actor has substantive unread messages (not other users' unread or stale pokes).
-  //    g is recorded above, u is exempted, and cooldown thresholds still arm if breached.
-  if (cfg.allowWithUnreadMessages && actorHasSubstantiveUnread) {
-    let armedNote = '';
-    if (cfg.groupCooldownSec > 0 && groupOnlyProb <= cfg.cooldownThreshold) {
-      groupCooldownUntil.set(sessionKey, nowMs + cfg.groupCooldownSec * 1000);
-      pruneMapCapacity(groupCooldownUntil, MAX_GROUPS);
-      stats.triggeredGroupCooldown += 1;
-      armedNote = ' · 已触发全群冷却';
-    } else if (cfg.userCooldownSec > 0 && effectiveProb <= cfg.cooldownThreshold) {
-      userCooldownUntil.set(userMapKey, nowMs + cfg.userCooldownSec * 1000);
-      pruneMapCapacity(userCooldownUntil, MAX_GROUPS * MAX_USERS_PER_GROUP);
-      stats.triggeredUserCooldown += 1;
-      armedNote = ' · 已触发个人冷却';
-    }
-    stats.allowed += 1;
-    stats.allowedWithUnread += 1;
-    pushLog({
-      ts: nowMs,
-      sessionKey,
-      actor: actorName || actorId,
-      verdict: 'allow',
-      reason: `本人有有效未读(${ugTransition}${armedNote})`,
-    });
-    return { skip: false };
-  }
-
-  // 5.5 First-poke 0-Token controlled pokeBack (opt-in toggle):
-  //     When enabled, if this user has no prior poke in the decay window, has passed the personal
-  //     poke-back cooldown, has no substantive unread messages, and the group is still quiet,
-  //     ask Bridge to poke back directly without waking the LLM (while still counting u & g above).
-  if (cfg.firstPokeBackEnabled && !actorHasSubstantiveUnread && uCount === 0) {
-    const lastPb = userLastPokeBackAt.get(userMapKey) || 0;
-    const pbCooldownMs = cfg.firstPokeBackCooldownMin * 60 * 1000;
-    const pbReady = lastPb === 0 || (nowMs - lastPb) >= pbCooldownMs;
-    const groupQuiet = gCount <= cfg.firstPokeBackMaxGroupPokes
-      && !(cfg.groupCooldownSec > 0 && groupOnlyProb <= cfg.cooldownThreshold);
-    if (pbReady && groupQuiet) {
-      userLastPokeBackAt.set(userMapKey, nowMs);
-      pruneMapCapacity(userLastPokeBackAt, MAX_GROUPS * MAX_USERS_PER_GROUP);
-      stats.skipped += 1;
-      stats.pokeBacked += 1;
-      pushLog({
-        ts: nowMs,
-        sessionKey,
-        actor: actorName || actorId,
-        verdict: 'pokeback',
-        reason: `首戳0-Token回戳(${ugTransition})`,
-      });
-      return { skip: true, pokeBack: true };
-    }
-  }
-
-  // 6. Threshold check -> trigger group cooldown if pure group atmosphere dropped below threshold
-  if (cfg.groupCooldownSec > 0 && groupOnlyProb <= cfg.cooldownThreshold) {
-    groupCooldownUntil.set(sessionKey, nowMs + cfg.groupCooldownSec * 1000);
-    pruneMapCapacity(groupCooldownUntil, MAX_GROUPS);
-    stats.triggeredGroupCooldown += 1;
-
-    if (cfg.announceGroupCooldown) {
-      stats.allowed += 1;
-      stats.announcedGroupCooldown += 1;
-      pushLog({
-        ts: nowMs,
-        sessionKey,
-        actor: actorName || actorId,
-        verdict: 'announce',
-        reason: `触发全群冷却(${cfg.groupCooldownSec}s · 群氛围${formatPct(groupOnlyProb)} · g:${gCount}→${gAfter})并吐槽`,
-      });
-      return {
-        skip: false,
-        extraPrompt: '【戳一戳防刷屏提示】群里大家最近连续频繁戳你，你已经有点被戳烦了。请用符合自己人设的简短一句话自然吐槽一句（表达别再戳了、接下来暂时不理戳一戳了），说完即可，不要长篇大论。',
-      };
-    }
-
-    stats.skipped += 1;
-    stats.skippedGroupCooldown += 1;
-    pushLog({
-      ts: nowMs,
-      sessionKey,
-      actor: actorName || actorId,
-      verdict: 'skip',
-      reason: `触发全群冷却(${cfg.groupCooldownSec}s · 群氛围${formatPct(groupOnlyProb)} · g:${gCount}→${gAfter})`,
-    });
-    return { skip: true };
-  }
-
-  // 7. Threshold check -> trigger personal cooldown if combined probability dropped below threshold
-  if (cfg.userCooldownSec > 0 && effectiveProb <= cfg.cooldownThreshold) {
-    userCooldownUntil.set(userMapKey, nowMs + cfg.userCooldownSec * 1000);
-    pruneMapCapacity(userCooldownUntil, MAX_GROUPS * MAX_USERS_PER_GROUP);
-    stats.triggeredUserCooldown += 1;
-
-    const lastAnnounce = groupLastUserAnnounceAt.get(sessionKey) || 0;
-    const canAnnounceUser = cfg.announceUserCooldown
-      && (lastAnnounce === 0 || (nowMs - lastAnnounce >= USER_ANNOUNCE_COOLDOWN_MS));
-    if (canAnnounceUser) {
-      groupLastUserAnnounceAt.set(sessionKey, nowMs);
-      pruneMapCapacity(groupLastUserAnnounceAt, MAX_GROUPS);
-      stats.allowed += 1;
-      stats.announcedUserCooldown += 1;
-      pushLog({
-        ts: nowMs,
-        sessionKey,
-        actor: actorName || actorId,
-        verdict: 'announce',
-        reason: `触发个人冷却(${cfg.userCooldownSec}s · 概率${formatPct(effectiveProb)} · ${ugTransition})并吐槽`,
-      });
-      const whoHint = actorName ? `「${actorName}」` : '这位群友';
-      return {
-        skip: false,
-        extraPrompt: `【戳一戳防刷屏提示】${whoHint}最近连续频繁戳你，你有点被戳烦了。请用符合自己人设的简短一句话自然吐槽对方一句（表达别再一直戳了、接下来暂时不理他戳一戳了），说完即可，不要长篇大论。`,
-      };
-    }
-
-    stats.skipped += 1;
-    stats.skippedUserCooldown += 1;
-    pushLog({
-      ts: nowMs,
-      sessionKey,
-      actor: actorName || actorId,
-      verdict: 'skip',
-      reason: `触发个人冷却(${cfg.userCooldownSec}s · 概率${formatPct(effectiveProb)} · ${ugTransition})`,
-    });
-    return { skip: true };
-  }
-
-  // 8. Probability roll
-  if (rand >= effectiveProb) {
-    stats.skipped += 1;
-    stats.skippedProbability += 1;
-    pushLog({
-      ts: nowMs,
-      sessionKey,
-      actor: actorName || actorId,
-      verdict: 'skip',
-      reason: `概率略过(${formatPct(effectiveProb)}${spareUNote} · ${ugTransition})`,
-    });
-    return { skip: true };
-  }
-
-  stats.allowed += 1;
-  pushLog({
-    ts: nowMs,
-    sessionKey,
-    actor: actorName || actorId,
-    verdict: 'allow',
-    reason: `放行(${formatPct(effectiveProb)}${spareUNote} · ${ugTransition})`,
+  const bucket = windows.get(sessionKey) || { group: [], users: new Map() };
+  const groupTimes = pruneWindow(bucket.group, nowMs, MAX_PERSIST_WINDOW_MS);
+  const userTimes = pruneWindow(bucket.users.get(actor.actorKey), nowMs, MAX_PERSIST_WINDOW_MS);
+  const windowMs = cfg.decayWindowMin * 60_000;
+  const g = countWindow(groupTimes, nowMs, windowMs);
+  const u = countWindow(userTimes, nowMs, windowMs);
+  const hasUnread = Number(unreadCount) > 1 && (deps.hasActorSubstantiveUnread
+    ? Boolean(deps.hasActorSubstantiveUnread(sessionKey, {
+      actorId: actor.uid || actor.lower, actorName: actor.name, actorNameLower: actor.lower, recentUserText,
+    }))
+    : hasActorSubstantiveUnread(actor.unread, actor.uid, actor.lower));
+  const lastRequest = userLastPokeBackAt.get(userMapKey);
+  const lastAnnounce = groupLastUserAnnounceAt.get(sessionKey);
+  const step = decidePokeStep(cfg, u, g, {
+    hasUnread,
+    requestReady: lastRequest == null || nowMs - lastRequest >= cfg.firstPokeBackCooldownMin * 60_000,
+    announceReady: lastAnnounce == null || nowMs - lastAnnounce >= USER_ANNOUNCE_COOLDOWN_MS,
   });
-  return { skip: false };
+
+  // 仅按最大窗口裁剪历史，切换预设不能让群和个人的记录各自消失。
+  groupTimes.push(nowMs);
+  bucket.group = groupTimes;
+  if (!step.allowUnread) {
+    userTimes.push(nowMs);
+    rememberWindow(bucket.users, actor.actorKey, userTimes, MAX_USERS_PER_GROUP);
+  }
+  rememberWindow(windows, sessionKey, bucket, MAX_GROUPS);
+  const transition = `u:${u}→${step.allowUnread ? u : u + 1},g:${g}→${g + 1}`;
+
+  const group = step.cooldown === 'group';
+  const scope = group ? '全群' : '个人';
+  const duration = group ? cfg.groupCooldownSec : cfg.userCooldownSec;
+  if (step.cooldown) {
+    if (group) {
+      groupCooldownUntil.set(sessionKey, nowMs + duration * 1000);
+      stats.triggeredGroupCooldown++;
+    } else {
+      userCooldownUntil.set(userMapKey, nowMs + duration * 1000);
+      stats.triggeredUserCooldown++;
+    }
+  }
+  if (step.allowUnread) {
+    stats.allowedWithUnread++;
+    const note = step.cooldown ? ' · 已触发' + scope + '冷却' : '';
+    return finish('allow', `本人有有效未读(${transition}${note})`, Boolean(step.cooldown));
+  }
+  if (step.cooldown) {
+    const prob = group ? '群氛围' + formatPct(step.groupProb) : '概率' + formatPct(step.probability);
+    const detail = `触发${scope}冷却(${duration}s · ${prob} · ${transition})`;
+    if (step.announce) {
+      if (group) stats.announcedGroupCooldown++;
+      else {
+        groupLastUserAnnounceAt.set(sessionKey, nowMs);
+        stats.announcedUserCooldown++;
+      }
+      const prompt = group
+        ? '【戳一戳防刷屏提示】群里大家最近连续频繁戳你，你已经有点被戳烦了。请用符合自己人设的简短一句话自然吐槽一句（表达别再戳了、接下来暂时不理戳一戳了），说完即可，不要长篇大论。'
+        : '【戳一戳防刷屏提示】刚刚戳你的这位群友最近连续频繁戳你，你有点被戳烦了。请用符合自己人设的简短一句话自然吐槽对方（表达别再一直戳了、接下来暂时不理他戳一戳了），说完即可，不要长篇大论。';
+      return finish('announce', detail + ' · 请求吐槽', true, prompt);
+    }
+    if (group) stats.skippedGroupCooldown++;
+    else stats.skippedUserCooldown++;
+    return finish('skip', detail, true);
+  }
+  if (step.requestPoke) {
+    // 宿主暂无回执。只记录请求并限制重复请求，不推断是否送达。
+    userLastPokeBackAt.set(userMapKey, nowMs);
+    stats.pokeBacked++;
+    return finish('pokeback', `首戳 0-Token 请求回戳(${transition})`, true);
+  }
+  const rand = typeof deps.random === 'function' ? deps.random() : Math.random();
+  const roll = `${formatPct(step.probability)} · ${transition}`;
+  if (rand >= step.probability) {
+    stats.skippedProbability++;
+    return finish('skip', `概率略过(${roll})`);
+  }
+  return finish('allow', `放行(${roll})`);
 }
 
 function buildDashboardSnapshot(config = {}) {
@@ -995,20 +825,28 @@ function buildDashboardSnapshot(config = {}) {
   const cfg = normalizeConfig(config);
   const windowMs = cfg.decayWindowMin * 60 * 1000;
 
-  const activeGroups = [];
-  for (const [sk, arr] of groupPokeTimes.entries()) {
-    const valid = pruneWindow(arr, nowMs, windowMs);
-    const cdUntil = groupCooldownUntil.get(sk) || 0;
-    let coolingUsers = 0;
-    const prefix = `${sk}::`;
-    for (const [uk, until] of userCooldownUntil.entries()) {
-      if (uk.startsWith(prefix) && until > nowMs) coolingUsers += 1;
+  const byGroup = new Map();
+  for (const [uk, until] of userCooldownUntil) {
+    if (until <= nowMs) {
+      userCooldownUntil.delete(uk);
+      continue;
     }
-    if (valid.length > 0 || cdUntil > nowMs || coolingUsers > 0) {
-      const groupProb = cfg.baseProbability * Math.pow(cfg.groupDecayFactor, valid.length);
+    if (!cfg.userCooldownSec) continue;
+    const sk = uk.slice(0, uk.indexOf('::'));
+    byGroup.set(sk, (byGroup.get(sk) || 0) + 1);
+  }
+  const activeGroups = [];
+  const groups = new Set([...windows.keys(), ...groupCooldownUntil.keys(), ...byGroup.keys()]);
+  for (const sk of groups) {
+    const times = windows.get(sk)?.group || [];
+    const count = countWindow(times, nowMs, windowMs);
+    const cdUntil = cfg.groupCooldownSec && groupCooldownUntil.get(sk) || 0;
+    const coolingUsers = byGroup.get(sk) || 0;
+    if (count || cdUntil > nowMs || coolingUsers) {
+      const groupProb = decidePokeStep(cfg, 0, count).groupProb;
       activeGroups.push({
         sessionKey: sk,
-        windowPokes: valid.length,
+        windowPokes: count,
         groupProb: Number(groupProb.toFixed(4)),
         groupCooldownRemainSec: cdUntil > nowMs ? Math.ceil((cdUntil - nowMs) / 1000) : 0,
         coolingUsers,
@@ -1017,12 +855,17 @@ function buildDashboardSnapshot(config = {}) {
   }
   activeGroups.sort((a, b) => b.windowPokes - a.windowPokes || b.groupCooldownRemainSec - a.groupCooldownRemainSec);
 
+  let customPresets = [], presetError = '';
+  try { customPresets = readCustomPresetsFromDisk(); }
+  catch (error) { presetError = error.message; }
+
   return {
     ok: true,
     nowMs,
     config: cfg,
     builtinPresets: BUILTIN_PRESETS,
-    customPresets: readCustomPresetsFromDisk(),
+    customPresets, presetError, persistenceError,
+    activeGroupCount: activeGroups.length,
     stats: { ...stats },
     activeGroups: activeGroups.slice(0, 12),
     recentLogs: recentLogs.slice(0, 24),
@@ -1124,7 +967,12 @@ function buildPanelHtml() {
     box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.16);
     flex-shrink: 0;
   }
-  .toolbar-actions { display: flex; gap: 6px; align-items: center; }
+  .toolbar-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .notice { padding: 9px 12px; border-radius: 8px; background: var(--danger-soft); color: var(--danger); }
+  #clearConfirm .toolbar-actions { margin-top: 8px; }
+  #btnConfirmClear { color: var(--danger); }
+  .note { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+  #policyNote { margin: 0 0 6px; }
 
   .btn {
     border: 1px solid var(--border-strong);
@@ -1166,7 +1014,7 @@ function buildPanelHtml() {
   }
   .kpi-k { font-size: 11px; color: var(--muted); }
   .kpi-v { font-size: 20px; font-weight: 700; margin-top: 2px; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
-  .kpi-s { font-size: 11px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi-s { font-size: 11px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
 
   .section {
     background: var(--surface);
@@ -1216,7 +1064,9 @@ function buildPanelHtml() {
     box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
     pointer-events: none;
     display: none;
-    gap: 10px;
+    gap: 4px 10px;
+    flex-wrap: wrap;
+    max-width: calc(100% - 24px);
     align-items: center;
     font-variant-numeric: tabular-nums;
   }
@@ -1417,7 +1267,7 @@ function buildPanelHtml() {
     background: var(--surface-2);
     border: 1px solid var(--border);
   }
-  .g-key { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; color: var(--muted); min-width: 110px; }
+  .g-key { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; color: var(--muted); min-width: 88px; overflow-wrap: anywhere; }
   .bar-wrap { flex: 1; height: 6px; background: rgba(148, 163, 184, 0.20); border-radius: 999px; overflow: hidden; }
   .bar-fill { height: 100%; border-radius: 999px; transition: width .25s ease; }
   .g-meta { font-size: 11.5px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -1432,6 +1282,7 @@ function buildPanelHtml() {
     border: 1px solid var(--border);
     font-size: 12px;
     flex-wrap: wrap;
+    overflow-wrap: anywhere;
   }
   .badge { padding: 1px 6px; border-radius: 5px; font-size: 11px; font-weight: 600; }
   .badge.allow { background: var(--ok-bg); color: var(--ok-fg); }
@@ -1447,6 +1298,8 @@ function buildPanelHtml() {
   }
   @media (max-width: 640px) {
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .g-row, .preset-add-wrap, .ctrl-top { flex-wrap: wrap; }
+    .bar-wrap { min-width: 45px; }
     .milestones { grid-template-columns: 1fr; }
   }
 </style>
@@ -1462,15 +1315,23 @@ function buildPanelHtml() {
     </div>
     <div class="toolbar-actions">
       <button class="btn" id="btnRefresh" type="button">刷新数据</button>
-      <button class="btn" id="btnClear" type="button">清空统计</button>
+      <button class="btn" id="btnClear" type="button" aria-expanded="false" aria-controls="clearConfirm">重置冷却与统计</button>
+    </div>
+  </div>
+  <div id="panelError" class="notice" role="alert" hidden></div>
+  <div id="clearConfirm" class="notice" hidden>
+    确定清空所有群的统计、日志、滑动窗口、个人及全群冷却、请求回戳与吐槽间隔吗？参数和预设会保留。
+    <div class="toolbar-actions">
+      <button class="btn" id="btnCancelClear" type="button">取消</button>
+      <button class="btn" id="btnConfirmClear" type="button">确认重置所有群</button>
     </div>
   </div>
 
   <div class="kpis">
-    <div class="kpi"><div class="kpi-k">累计群戳</div><div class="kpi-v" id="kTotal">0</div><div class="kpi-s" id="kAllow">放行 0 次</div></div>
-    <div class="kpi"><div class="kpi-k">已拦截省下</div><div class="kpi-v" id="kSkip">0</div><div class="kpi-s" id="kRate">拦截率 0%</div></div>
+    <div class="kpi"><div class="kpi-k">群戳判定次数</div><div class="kpi-v" id="kTotal">0</div><div class="kpi-s" id="kAllow">放行 0 次</div></div>
+    <div class="kpi"><div class="kpi-k">跳过唤醒</div><div class="kpi-v" id="kSkip">0</div><div class="kpi-s" id="kRate">拦截率 0%</div></div>
     <div class="kpi"><div class="kpi-k">冷却触发</div><div class="kpi-v" id="kCd">0</div><div class="kpi-s" id="kCdSub">个人 0 · 全群 0</div></div>
-    <div class="kpi"><div class="kpi-k">直通豁免</div><div class="kpi-v" id="kEx">0</div><div class="kpi-s" id="kExSub">主人 0 · 未读 0</div></div>
+    <div class="kpi"><div class="kpi-k">直通豁免</div><div class="kpi-v" id="kEx">0</div><div class="kpi-s" id="kExSub">主人 0 · 名单 0 · 未读 0</div></div>
   </div>
 
   <div class="section">
@@ -1484,6 +1345,7 @@ function buildPanelHtml() {
       </div>
     </div>
 
+    <div id="policyNote" class="note"></div>
     <div class="chart-shell">
       <div id="chartTip" class="chart-tip"></div>
       <div id="chartWrap"></div>
@@ -1495,9 +1357,9 @@ function buildPanelHtml() {
       <div class="ctrl">
         <div class="ctrl-top">
           <span class="ctrl-label">初始概率</span>
-          <span class="num-wrap"><input class="num-input" id="nBase" type="number" min="5" max="100" step="1" value="100" /><span class="num-unit">%</span></span>
+          <span class="num-wrap"><input class="num-input" id="nBase" type="number" min="5" max="100" step="1" value="80" /><span class="num-unit">%</span></span>
         </div>
-        <input id="sBase" type="range" min="5" max="100" step="1" value="100" />
+        <input id="sBase" type="range" min="5" max="100" step="1" value="80" />
       </div>
       <div class="ctrl">
         <div class="ctrl-top">
@@ -1509,13 +1371,13 @@ function buildPanelHtml() {
       <div class="ctrl">
         <div class="ctrl-top">
           <span class="ctrl-label">群衰减</span>
-          <span class="num-wrap"><input class="num-input" id="nGroup" type="number" min="0.10" max="0.99" step="0.01" value="0.80" /><span class="num-unit">×</span></span>
+          <span class="num-wrap"><input class="num-input" id="nGroup" type="number" min="0.10" max="0.99" step="0.01" value="0.72" /><span class="num-unit">×</span></span>
         </div>
-        <input id="sGroup" type="range" min="0.10" max="0.99" step="0.01" value="0.80" />
+        <input id="sGroup" type="range" min="0.10" max="0.99" step="0.01" value="0.72" />
       </div>
       <div class="ctrl">
         <div class="ctrl-top">
-          <span class="ctrl-label">冷却阈值</span>
+          <label class="ctrl-label" for="nThresh" title="阈值至少低于初始概率 1 个百分点">冷却阈值</label>
           <span class="num-wrap"><input class="num-input" id="nThresh" type="number" min="1" max="90" step="1" value="12" /><span class="num-unit">%</span></span>
         </div>
         <input id="sThresh" type="range" min="1" max="90" step="1" value="12" />
@@ -1523,9 +1385,9 @@ function buildPanelHtml() {
       <div class="ctrl">
         <div class="ctrl-top">
           <span class="ctrl-label">滑动窗口</span>
-          <span class="num-wrap"><input class="num-input" id="nWin" type="number" min="1" max="120" step="1" value="8" /><span class="num-unit">分</span></span>
+          <span class="num-wrap"><input class="num-input" id="nWin" type="number" min="1" max="120" step="1" value="12" /><span class="num-unit">分</span></span>
         </div>
-        <input id="sWin" type="range" min="1" max="120" step="1" value="8" />
+        <input id="sWin" type="range" min="1" max="120" step="1" value="12" />
       </div>
     </div>
 
@@ -1555,7 +1417,7 @@ function buildPanelHtml() {
   <div class="monitor-grid">
     <div class="section">
       <div class="sec-head">
-        <span class="sec-title">活跃群氛围</span>
+        <span class="sec-title">活跃群氛围</span><span id="groupCount" class="note"></span>
       </div>
       <div id="groupList" class="group-list"><div class="empty">当前没有活跃群戳记录</div></div>
     </div>
@@ -1569,16 +1431,20 @@ function buildPanelHtml() {
 </div>
 
 <script>
-  const DEFAULT_CURVE = { baseProbability: 0.80, userDecayFactor: 0.60, groupDecayFactor: 0.72, cooldownThreshold: 0.12, decayWindowMin: 12 };
-  let builtinPresets = [
-    { id: 'balanced', name: '日常均衡', builtin: true, cooldownHint: '建议冷却：个人 180s / 全群 300s', params: { ...DEFAULT_CURVE } },
-    { id: 'anti-relay', name: '严防轮流戳', builtin: true, cooldownHint: '建议冷却：个人 300s / 全群 600s', params: { baseProbability: 0.80, userDecayFactor: 0.55, groupDecayFactor: 0.65, cooldownThreshold: 0.18, decayWindowMin: 20 } },
-  ];
+  const DEFAULT_CURVE_CONFIG = ${JSON.stringify(DEFAULT_CURVE_CONFIG)};
+  const clampNum = ${clampNum.toString()};
+  const normalizeCurveParams = ${normalizeCurveParams.toString()};
+  const decidePokeStep = ${decidePokeStep.toString()};
+  const simulatePokeCurves = ${simulatePokeCurves.toString()};
+  let policy = ${JSON.stringify(normalizeConfig({}, { preferExplicitCurve: true }))};
+  let builtinPresets = ${JSON.stringify(BUILTIN_PRESETS)};
   let customPresets = [];
   let seq = 0;
   const pending = new Map();
-  let savedCurve = { ...DEFAULT_CURVE };
+  let savedCurve = { ...DEFAULT_CURVE_CONFIG };
   let dirty = false;
+  let draftVersion = 0, refreshVersion = 0, saveVersion = 0;
+  let saving = false, changingPreset = false, clearing = false;
   let lastReportedHeight = 0;
 
   function callExtAction(action, payload = {}) {
@@ -1595,7 +1461,7 @@ function buildPanelHtml() {
 
   window.addEventListener('message', (ev) => {
     const msg = ev && ev.data;
-    if (!msg || msg.type !== 'hakimi-ext-result' || !msg.reqId) return;
+    if (ev.source !== window.parent || !msg || msg.type !== 'hakimi-ext-result' || !msg.reqId) return;
     const item = pending.get(msg.reqId);
     if (!item) return;
     clearTimeout(item.timer);
@@ -1640,32 +1506,18 @@ function buildPanelHtml() {
   ];
 
   function readDraftCurve() {
-    const out = {};
-    for (const f of fields) {
-      const raw = Number(f.s.value);
-      const val = Number.isFinite(raw) ? clamp(raw, f.min, f.max) : f.min;
-      out[f.key] = f.scale === 100 ? Number((val / 100).toFixed(4)) : Number(val.toFixed(4));
-    }
-    if (out.cooldownThreshold >= out.baseProbability) {
-      out.cooldownThreshold = Math.max(0.01, Number((out.baseProbability - 0.01).toFixed(4)));
-    }
-    return out;
+    const values = Object.fromEntries(fields.map(f => [f.key, Number(f.s.value) / f.scale]));
+    return normalizeCurveParams(values);
   }
 
   function sameCurve(a, b) {
-    return (
-      Math.abs((a.baseProbability || 0) - (b.baseProbability || 0)) < 0.001
-      && Math.abs((a.userDecayFactor || 0) - (b.userDecayFactor || 0)) < 0.001
-      && Math.abs((a.groupDecayFactor || 0) - (b.groupDecayFactor || 0)) < 0.001
-      && Math.abs((a.cooldownThreshold || 0) - (b.cooldownThreshold || 0)) < 0.001
-      && Math.round(a.decayWindowMin || 8) === Math.round(b.decayWindowMin || 8)
-    );
+    return fields.every(f => a[f.key] === b[f.key]);
   }
 
   function updateDirtyUI(statusText, statusClass) {
     const draft = readDraftCurve();
     dirty = !sameCurve(draft, savedCurve);
-    document.getElementById('btnSave').disabled = !dirty;
+    document.getElementById('btnSave').disabled = saving || !dirty;
     document.getElementById('btnReset').disabled = !dirty;
     const st = document.getElementById('saveStatus');
     if (statusText) {
@@ -1680,53 +1532,40 @@ function buildPanelHtml() {
     }
   }
 
-  function applyCurveToControls(cfg) {
+  function writeControls(cfg) {
+    const curve = normalizeCurveParams(cfg);
     for (const f of fields) {
-      const raw = Number(cfg[f.key] ?? DEFAULT_CURVE[f.key]);
-      const displayVal = clamp(raw * f.scale, f.min, f.max);
-      const formatted = f.decimals > 0 ? displayVal.toFixed(f.decimals) : String(Math.round(displayVal));
-      f.s.value = formatted;
-      f.n.value = formatted;
+      const max = f.key === 'cooldownThreshold'
+        ? Math.min(f.max, Math.round(curve.baseProbability * 100) - 1) : f.max;
+      f.s.max = f.n.max = String(max);
+      const value = (curve[f.key] * f.scale).toFixed(f.decimals);
+      f.s.value = f.n.value = value;
     }
+  }
+
+  function applyCurveToControls(cfg) {
+    draftVersion++;
+    writeControls(cfg);
     renderChart();
     updateDirtyUI();
   }
 
-  let chartSeries = null;
   function renderChart() {
-    const c = readDraftCurve();
-    const pBase = c.baseProbability;
-    const rUser = c.userDecayFactor;
-    const rGroup = c.groupDecayFactor;
+    const c = { ...policy, ...readDraftCurve() };
     const thresh = c.cooldownThreshold;
-    const winMin = c.decayWindowMin;
-
-    const maxSteps = 12;
-    const solo = [];
-    let soloCdAt = null;
-    for (let k = 1; k <= maxSteps; k++) {
-      const y = pBase * Math.pow(rUser, k - 1) * Math.pow(rGroup, k - 1);
-      if (soloCdAt === null && y <= thresh) soloCdAt = k;
-      solo.push({ x: k, y: (soloCdAt !== null && k > soloCdAt) ? 0 : y });
-    }
-
-    const gPre = soloCdAt ? soloCdAt : 3;
-    const follower = [];
-    let folCdAt = null;
-    for (let k = 1; k <= 6; k++) {
-      const y = pBase * Math.pow(rUser, k - 1) * Math.pow(rGroup, gPre + k - 1);
-      if (folCdAt === null && y <= thresh) folCdAt = k;
-      follower.push({ x: k, y: (folCdAt !== null && k > folCdAt) ? 0 : y });
-    }
-
-    const group = [];
-    let grpCdAt = null;
-    for (let k = 1; k <= maxSteps; k++) {
-      const y = pBase * Math.pow(rGroup, k - 1);
-      if (grpCdAt === null && y <= thresh) grpCdAt = k;
-      group.push({ x: k, y: (grpCdAt !== null && k > grpCdAt) ? 0 : y });
-    }
-    chartSeries = { solo, follower, group, maxSteps, thresh };
+    const curves = simulatePokeCurves(c);
+    const solo = curves.solo.points;
+    const follower = curves.follower?.points || [];
+    const group = curves.group.points;
+    const maxSteps = solo.length;
+    const soloCdAt = curves.solo.firstCooldown?.at;
+    const folCdAt = curves.follower?.firstCooldown?.at;
+    const grpCdAt = curves.group.firstCooldown?.at;
+    const seconds = n => n > 0 ? n + ' 秒' : '关闭';
+    document.getElementById('policyNote').textContent =
+      '模拟窗口内连续纯戳的唤醒概率，未跨过冷却截止，首次请求间隔已满足。个人冷却' +
+      seconds(c.userCooldownSec) + '，全群冷却' + seconds(c.groupCooldownSec) +
+      (c.firstPokeBackEnabled ? '，首戳可请求回戳（g ≤ ' + c.firstPokeBackMaxGroupPokes + '）' : '，首戳请求回戳关闭') + '。';
 
     const W = 760, H = 225, padL = 42, padR = 16, padT = 16, padB = 28;
     const pw = W - padL - padR, ph = H - padT - padB;
@@ -1771,10 +1610,11 @@ function buildPanelHtml() {
         '<defs>' +
           '<linearGradient id="gSolo" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="var(--c1)" stop-opacity="0.14"/><stop offset="100%" stop-color="var(--c1)" stop-opacity="0"/></linearGradient>' +
         '</defs>' +
-        '<rect x="' + padL + '" y="' + ty + '" width="' + pw + '" height="' + cdZoneH + '" fill="var(--danger-soft)" rx="2"/>' +
+        (c.userCooldownSec || c.groupCooldownSec ? '<rect x="' + padL + '" y="' + ty + '" width="' + pw + '" height="' + cdZoneH + '" fill="var(--danger-soft)" rx="2"/>' : '') +
         gridHtml + xTicks +
         '<line x1="' + padL + '" y1="' + ty + '" x2="' + (W - padR) + '" y2="' + ty + '" stroke="var(--danger)" stroke-width="1.4" stroke-dasharray="5 4"/>' +
-        '<text x="' + (W - padR - 4) + '" y="' + (Number(ty) - 5) + '" text-anchor="end" fill="var(--danger)" font-size="10.5" font-weight="600">冷却线 ' + pct(thresh) + '</text>' +
+        '<text x="' + (W - padR - 4) + '" y="' + (Number(ty) - 5) + '" text-anchor="end" fill="var(--danger)" font-size="10.5" font-weight="600">' +
+        (c.userCooldownSec || c.groupCooldownSec ? '冷却线 ' : '阈值未启用 ') + pct(thresh) + '</text>' +
         '<path d="' + areaPath(solo) + '" fill="url(#gSolo)"/>' +
         '<path d="' + linePath(group) + '" fill="none" stroke="var(--c3)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>' +
         '<path d="' + linePath(follower) + '" fill="none" stroke="var(--c2)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>' +
@@ -1787,6 +1627,7 @@ function buildPanelHtml() {
       '</svg>';
 
     const tip = document.getElementById('chartTip');
+    tip.classList.remove('show');
     const guide = document.getElementById('hoverGuide');
     document.querySelectorAll('.hit-col').forEach((el) => {
       el.addEventListener('mouseenter', () => {
@@ -1799,11 +1640,13 @@ function buildPanelHtml() {
           guide.setAttribute('x2', sx(k).toFixed(1));
           guide.setAttribute('visibility', 'visible');
         }
+        const describe = pt => pct(pt.y) + (pt.label ? ' · ' + pt.label : '') +
+          (pt.probability != null && pt.y !== pt.probability ? '（衰减后 ' + pct(pt.probability) + '）' : '');
         tip.innerHTML =
           '<strong>第 ' + k + ' 戳</strong>' +
-          '<span style="color:var(--c1)">单人 ' + pct(sPt ? sPt.y : 0) + '</span>' +
-          (fPt ? ('<span style="color:var(--c2)">跟风 ' + pct(fPt.y) + '</span>') : '') +
-          '<span style="color:var(--c3)">群氛围 ' + pct(gPt ? gPt.y : 0) + '</span>';
+          '<span style="color:var(--c1)">单人 ' + describe(sPt) + '</span>' +
+          (fPt ? ('<span style="color:var(--c2)">跟风 ' + describe(fPt) + '</span>') : '') +
+          '<span style="color:var(--c3)">群氛围 ' + describe(gPt) + '</span>';
         tip.classList.add('show');
       });
     });
@@ -1812,35 +1655,35 @@ function buildPanelHtml() {
       if (guide) guide.setAttribute('visibility', 'hidden');
     };
 
+    const milestone = series => series.firstCooldown
+      ? '第 ' + series.firstCooldown.at + ' 戳进' + series.firstCooldown.scope + '冷却'
+      : series.points.length + ' 戳内未进冷却';
+    const followerHint = curves.follower
+      ? '首戳 ' + (follower[0].label || pct(follower[0].y)) + ' · ' + milestone(curves.follower)
+      : (curves.solo.firstCooldown ? '已全群冷却，跟风戳也被拦截' : '未触发个人冷却，暂无跟风场景');
     document.getElementById('milestones').innerHTML =
-      '<div class="ms"><span class="ms-k">单人狂戳</span><span class="ms-v">' + (soloCdAt ? ('第 ' + soloCdAt + ' 戳进个人冷却') : (maxSteps + ' 戳内未进冷却')) + '</span></div>' +
-      '<div class="ms"><span class="ms-k">前人冷却后他人跟风</span><span class="ms-v">首戳 ' + pct(follower[0].y) + ' · ' + (folCdAt ? ('第 ' + folCdAt + ' 戳冷却') : '6 戳内未冷却') + '</span></div>' +
-      '<div class="ms"><span class="ms-k">全群起哄 · ' + winMin + ' 分钟消气</span><span class="ms-v">' + (grpCdAt ? ('第 ' + grpCdAt + ' 戳全群冷却') : (maxSteps + ' 戳内未全群冷却')) + '</span></div>';
+      '<div class="ms"><span class="ms-k">单人狂戳</span><span class="ms-v">' + milestone(curves.solo) + '</span></div>' +
+      '<div class="ms"><span class="ms-k">前人冷却后他人跟风</span><span class="ms-v">' + followerHint + '</span></div>' +
+      '<div class="ms"><span class="ms-k">不同成员 · ' + c.decayWindowMin + ' 分钟滑窗</span><span class="ms-v">' + milestone(curves.group) + '</span></div>';
   }
 
   for (const f of fields) {
     f.s.addEventListener('input', () => {
-      const v = Number(f.s.value);
-      f.n.value = f.decimals > 0 ? v.toFixed(f.decimals) : String(Math.round(v));
-      renderChart();
-      updateDirtyUI();
+      applyCurveToControls(readDraftCurve());
       renderPresets();
     });
     f.n.addEventListener('input', () => {
-      const raw = Number(f.n.value);
-      if (!Number.isFinite(raw)) return;
-      const v = clamp(raw, f.min, f.max);
-      f.s.value = f.decimals > 0 ? v.toFixed(f.decimals) : String(Math.round(v));
+      draftVersion++;
+      if (!Number.isFinite(f.n.valueAsNumber)) return;
+      const v = clamp(f.n.valueAsNumber, f.min, Number(f.n.max));
+      f.s.value = v.toFixed(f.decimals);
+      if (f.n.valueAsNumber > Number(f.n.max)) f.n.value = f.s.value;
       renderChart();
       updateDirtyUI();
       renderPresets();
     });
     f.n.addEventListener('blur', () => {
-      const raw = Number(f.n.value);
-      const v = Number.isFinite(raw) ? clamp(raw, f.min, f.max) : Number(f.s.value);
-      const formatted = f.decimals > 0 ? v.toFixed(f.decimals) : String(Math.round(v));
-      f.n.value = formatted;
-      f.s.value = formatted;
+      writeControls(readDraftCurve());
       renderChart();
       updateDirtyUI();
       renderPresets();
@@ -1902,7 +1745,9 @@ function buildPanelHtml() {
       btn.addEventListener('click', async (ev) => {
         ev.stopPropagation();
         const pid = btn.getAttribute('data-del-preset-id');
-        if (!pid) return;
+        if (!pid || changingPreset) return;
+        changingPreset = true;
+        refreshVersion++;
         try {
           const res = await callExtAction('deleteCustomPreset', { id: pid });
           if (res && Array.isArray(res.customPresets)) {
@@ -1913,6 +1758,8 @@ function buildPanelHtml() {
           }
         } catch (e) {
           updateDirtyUI('删除失败：' + (e?.message || e), 'error');
+        } finally {
+          changingPreset = false;
         }
       });
     });
@@ -1949,6 +1796,9 @@ function buildPanelHtml() {
       inp?.focus();
       return;
     }
+    if (changingPreset) return;
+    changingPreset = true;
+    refreshVersion++;
     try {
       const res = await callExtAction('saveCustomPreset', { name, params: readDraftCurve() });
       if (res && Array.isArray(res.customPresets)) {
@@ -1959,20 +1809,22 @@ function buildPanelHtml() {
       }
     } catch (e) {
       updateDirtyUI('保存预设失败：' + (e?.message || e), 'error');
+    } finally {
+      changingPreset = false;
     }
   });
 
-  function renderDashboard(data) {
+  function renderDashboard(data, editAtSend) {
     if (!data || !data.stats) return;
     const st = data.stats;
-    const cfg = data.config || savedCurve;
-    savedCurve = {
-      baseProbability: cfg.baseProbability,
-      userDecayFactor: cfg.userDecayFactor,
-      groupDecayFactor: cfg.groupDecayFactor,
-      cooldownThreshold: cfg.cooldownThreshold,
-      decayWindowMin: cfg.decayWindowMin,
-    };
+    policy = data.config || policy;
+    const cfg = policy;
+    savedCurve = normalizeCurveParams(cfg);
+    const warning = document.getElementById('panelError');
+    warning.textContent = [data.persistenceError, data.presetError].filter(Boolean).join(' ');
+    warning.hidden = !warning.textContent;
+    document.getElementById('btnAddPresetToggle').disabled = Boolean(data.presetError);
+    document.getElementById('btnConfirmAddPreset').disabled = Boolean(data.presetError);
 
     document.getElementById('syncPill').textContent = '已同步 ' + fmtTime(data.nowMs || Date.now());
     document.getElementById('cfgNote').textContent =
@@ -1989,20 +1841,27 @@ function buildPanelHtml() {
       customPresets = data.customPresets;
     }
 
-    if (!dirty) applyCurveToControls(savedCurve);
+    if (editAtSend === draftVersion && !dirty && !fields.some(f => f.n === document.activeElement)) {
+      writeControls(savedCurve);
+    }
+    renderChart();
+    updateDirtyUI();
     renderPresets();
 
     const rate = st.totalGroupPokes > 0 ? Math.round((st.skipped / st.totalGroupPokes) * 100) : 0;
     document.getElementById('kTotal').textContent = String(st.totalGroupPokes || 0);
     document.getElementById('kAllow').textContent = '放行 ' + (st.allowed || 0) + ' 次';
     document.getElementById('kSkip').textContent = String(st.skipped || 0);
-    document.getElementById('kRate').textContent = '拦截率 ' + rate + '% · 回戳 ' + (st.pokeBacked || 0) + ' · 略过 ' + (st.skippedProbability || 0);
+    document.getElementById('kRate').textContent = '拦截率 ' + rate + '% · 请求回戳 ' + (st.pokeBacked || 0) + ' · 略过 ' + (st.skippedProbability || 0);
     document.getElementById('kCd').textContent = String((st.triggeredUserCooldown || 0) + (st.triggeredGroupCooldown || 0));
     document.getElementById('kCdSub').textContent = '个人 ' + (st.triggeredUserCooldown || 0) + ' · 全群 ' + (st.triggeredGroupCooldown || 0) + ' · 吐槽 ' + ((st.announcedUserCooldown || 0) + (st.announcedGroupCooldown || 0));
     document.getElementById('kEx').textContent = String((st.exemptedOwner || 0) + (st.exemptedName || 0) + (st.allowedWithUnread || 0));
-    document.getElementById('kExSub').textContent = '主人 ' + (st.exemptedOwner || 0) + ' · 本人未读 ' + (st.allowedWithUnread || 0);
+    document.getElementById('kExSub').textContent = '主人 ' + (st.exemptedOwner || 0) + ' · 名单 ' + (st.exemptedName || 0) + ' · 本人未读 ' + (st.allowedWithUnread || 0);
 
     const groups = Array.isArray(data.activeGroups) ? data.activeGroups : [];
+    const total = data.activeGroupCount ?? groups.length;
+    document.getElementById('groupCount').textContent = total > groups.length
+      ? '显示前 ' + groups.length + ' / ' + total + ' 群' : '共 ' + total + ' 群';
     const gBox = document.getElementById('groupList');
     if (groups.length === 0) {
       gBox.innerHTML = '<div class="empty">当前没有活跃群戳记录</div>';
@@ -2027,9 +1886,9 @@ function buildPanelHtml() {
     } else {
       lBox.innerHTML = logs.map((it) => {
         const cls = it.verdict === 'skip' ? 'skip' : (it.verdict === 'announce' ? 'announce' : (it.verdict === 'pokeback' ? 'pokeback' : 'allow'));
-        const txt = it.verdict === 'skip' ? '拦截' : (it.verdict === 'announce' ? '吐槽' : (it.verdict === 'pokeback' ? '回戳' : '放行'));
+        const txt = it.verdict === 'skip' ? '拦截' : (it.verdict === 'announce' ? '吐槽' : (it.verdict === 'pokeback' ? '请求回戳' : '放行'));
         return '<div class="log-item">' +
-          '<span class="mono">' + fmtTime(it.ts) + '</span>' +
+          '<span class="mono">' + fmtTime(it.ts) + ' · ' + esc(it.sessionKey || '未知群') + '</span>' +
           '<span class="badge ' + cls + '">' + txt + '</span>' +
           '<strong>' + esc(it.actor || '未知') + '</strong>' +
           '<span>' + esc(it.reason) + '</span>' +
@@ -2040,34 +1899,41 @@ function buildPanelHtml() {
   }
 
   async function refresh() {
+    if (saving || clearing || changingPreset) return;
+    const version = ++refreshVersion;
+    const editAtSend = draftVersion;
     try {
-      const res = await callExtAction('fetchDashboardData', {});
-      renderDashboard(res);
-    } catch {
-      document.getElementById('syncPill').textContent = '同步失败';
+      const res = await callExtAction('fetchDashboardData');
+      if (version === refreshVersion) renderDashboard(res, editAtSend);
+    } catch (e) {
+      if (version === refreshVersion) document.getElementById('syncPill').textContent = '同步失败，请重试';
     }
   }
 
   document.getElementById('btnSave').addEventListener('click', async () => {
+    if (saving || !dirty) return;
     const draft = readDraftCurve();
-    document.getElementById('btnSave').disabled = true;
+    const editAtSend = draftVersion;
+    const version = ++saveVersion;
+    refreshVersion++; // 已发出的读请求不能覆盖此次提交。
+    saving = true;
+    updateDirtyUI('正在保存…');
     try {
       const res = await callExtAction('saveCurveConfig', draft);
-      if (res && res.config) {
-        savedCurve = {
-          baseProbability: res.config.baseProbability,
-          userDecayFactor: res.config.userDecayFactor,
-          groupDecayFactor: res.config.groupDecayFactor,
-          cooldownThreshold: res.config.cooldownThreshold,
-          decayWindowMin: res.config.decayWindowMin,
-        };
-        applyCurveToControls(savedCurve);
-        updateDirtyUI('✓ 已保存并立即生效', 'saved');
-        await refresh();
-      }
+      if (version !== saveVersion) return;
+      if (!res?.config) throw new Error('宿主没有返回生效参数');
+      policy = res.config;
+      savedCurve = normalizeCurveParams(policy);
+      if (draftVersion === editAtSend) writeControls(savedCurve);
+      renderChart();
+      renderPresets();
+      saving = false;
+      updateDirtyUI();
+      await refresh();
     } catch (e) {
+      if (version !== saveVersion) return;
+      saving = false;
       updateDirtyUI('保存失败：' + (e?.message || e), 'error');
-      document.getElementById('btnSave').disabled = false;
     }
   });
 
@@ -2078,17 +1944,38 @@ function buildPanelHtml() {
   });
 
   document.getElementById('btnDefaults').addEventListener('click', () => {
-    applyCurveToControls(DEFAULT_CURVE);
+    applyCurveToControls(DEFAULT_CURVE_CONFIG);
     renderPresets();
     if (dirty) updateDirtyUI('● 已载入默认参数（日常均衡），点击「保存参数」生效', 'dirty');
   });
 
   document.getElementById('btnRefresh').addEventListener('click', refresh);
-  document.getElementById('btnClear').addEventListener('click', async () => {
+  function showClearConfirm(open) {
+    document.getElementById('clearConfirm').hidden = !open;
+    document.getElementById('btnClear').setAttribute('aria-expanded', String(open));
+    if (open) document.getElementById('btnCancelClear').focus();
+  }
+  document.getElementById('btnClear').addEventListener('click', () => showClearConfirm(true));
+  document.getElementById('btnCancelClear').addEventListener('click', () => showClearConfirm(false));
+  document.getElementById('btnConfirmClear').addEventListener('click', async () => {
+    if (clearing) return;
+    clearing = true;
+    refreshVersion++;
+    showClearConfirm(false);
+    const button = document.getElementById('btnClear');
+    button.disabled = true;
     try {
-      await callExtAction('resetStats', {});
-      await refresh();
-    } catch {}
+      await callExtAction('resetStats');
+    } catch (error) {
+      const warning = document.getElementById('panelError');
+      warning.textContent = '重置未完成：' + error.message;
+      warning.hidden = false;
+      return;
+    } finally {
+      clearing = false;
+      button.disabled = false;
+    }
+    await refresh();
   });
 
   applyCurveToControls(savedCurve);
@@ -2105,7 +1992,7 @@ export default {
   name: '群聊防狂戳节流',
   capsuleLabel: '防狂戳',
   version: '1.5.0',
-  description: '0-Token 群聊戳一戳防刷屏节流扩展：个人热度×群氛围双因子递减概率 + 跌破阈值分级冷却（个人/全群）+ 动态滑动窗口消气 + 首戳 0-Token 受控回戳 + 有效未读发言免计个人衰减 + 主人自动豁免，内置可视化曲线调参、方案预设与自定义预设管理面板。',
+  description: '群聊戳一戳节流。按个人与全群近期次数计算唤醒概率，达到阈值时优先执行冷却。可选首戳 0-Token 请求回戳、有效未读放行和昵称豁免，内置曲线模拟与预设管理面板。',
   author: 'evencyan',
   license: 'MIT',
   module: 'behavior',
@@ -2116,15 +2003,17 @@ export default {
       key: 'userCooldownSec',
       label: '个人冷却时长（秒）',
       type: 'number',
+      min: 0, max: 3600, step: 1,
       default: 180,
-      description: '个人概率跌破阈值后，对该成员静默多少秒（默认 180 秒；设为 0 关闭个人硬冷却）。',
+      description: '综合概率小于或等于阈值时触发，默认 180 秒。设为 0 立即解除个人冷却。到期后仍按滑窗内的次数计算。',
     },
     {
       key: 'groupCooldownSec',
       label: '全群冷却时长（秒）',
       type: 'number',
+      min: 0, max: 3600, step: 1,
       default: 300,
-      description: '纯群氛围概率跌破阈值后，对全群非主人戳一戳静默多少秒（默认 300 秒；设为 0 关闭全群硬冷却）。',
+      description: '群氛围概率小于或等于阈值时优先触发，默认 300 秒。设为 0 立即解除全群冷却。到期后仍按滑窗内的次数计算。',
     },
     {
       key: 'announceGroupCooldown',
@@ -2145,38 +2034,43 @@ export default {
       label: '本人有有效未读消息时放行',
       type: 'boolean',
       default: true,
-      description: '开启后，仅当戳你的群友本人在当前未读中已有实质发言（自动过滤纯水词/表情）时直接放行，避免误拦“说完话顺手戳一下”；其他群友的未读消息或旧戳一戳不会触发此豁免。',
+      description: '开启时本人有效未读直通且不计个人次数，仍计群次数并判定冷却。关闭后恢复个人计数与概率判定。已有硬冷却优先。',
     },
     {
       key: 'firstPokeBackEnabled',
-      label: '首戳无本人消息时 0-Token 自动回戳',
+      label: '首戳无本人消息时 0-Token 请求回戳',
       type: 'boolean',
       default: false,
-      description: '开启后，当某群友一段时间内首次纯戳（无本人有效未读、未处于冷却且群氛围尚清静）时，直接由宿主回戳对方而不唤醒大模型，并同步计入 u / g 衰减计数。',
+      description: '本人无有效未读、窗口内首次纯戳且未触发冷却时，可向宿主请求回戳。仍计个人与群次数，实际执行受宿主权限和限频约束。',
     },
     {
       key: 'firstPokeBackCooldownMin',
-      label: '个人首戳回戳冷却（分钟）',
+      label: '个人首戳请求回戳间隔（分钟）',
       type: 'number',
+      min: 1, max: 1440, step: 1,
       default: 30,
-      description: '同一群友触发 0-Token 首戳回戳后，至少间隔多少分钟才会再次触发首戳回戳（默认 30 分钟，防止短滑窗过后反复白嫖回戳）。',
+      description: '同一成员两次请求回戳之间的最短间隔，默认 30 分钟。宿主未提供动作回执，按请求时间计。',
     },
     {
       key: 'firstPokeBackMaxGroupPokes',
-      label: '首戳回戳群氛围上限（g ≤ N）',
+      label: '首戳请求回戳的群次数上限（g ≤ N）',
       type: 'number',
+      min: 0, max: 20, step: 1,
       default: 2,
-      description: '仅当当前窗口内群戳总次数 g 不超过该值时才允许首戳回戳（默认 2），防止全群轮流戳已变吵时继续给新人回戳正反馈。',
+      description: '本次判定前，窗口内全群累计次数 g 不超过该值时才可请求回戳，默认 2。',
     },
     {
       key: 'exemptNames',
       label: '额外豁免群昵称（可选，逗号或换行分隔）',
       type: 'textarea',
       default: '',
-      placeholder: '主人已自动豁免，此处仅用于额外豁免其他熟人昵称',
-      description: '主人/副管理员与私聊已自动识别豁免，无需填写；如需额外放行其他特定群友可在此填写。',
+      placeholder: '仅填写额外放行的群昵称',
+      description: '私聊与已识别的主人自动放行。此处按昵称匹配，所有群里的同名成员都会被豁免。',
     },
   ],
+  onConfigChange({ config } = {}) {
+    if (!clearDisabledCooldowns(normalizeConfig(config))) throw new Error(persistenceError);
+  },
   setupGuide: async () => ({
     title: '群聊防狂戳监控与曲线调参',
     summary: '在上方可视化曲线面板中直接调节并保存衰减概率参数；下方仅保留冷却时长、吐槽开关与豁免名单设置。',
@@ -2233,11 +2127,13 @@ export default {
           ? (Math.round((st.skipped / st.totalGroupPokes) * 100) + '%')
           : '0%';
         const lines = [
-          '📊 群聊防狂戳统计：共收到 ' + st.totalGroupPokes + ' 次群戳 | 已拦截 ' + st.skipped + ' 次（拦截率 ' + rate + '）| 放行 ' + st.allowed + ' 次',
-          '• 拦截明细：个人冷却 ' + st.skippedUserCooldown + ' 次 / 全群冷却 ' + st.skippedGroupCooldown + ' 次 / 概率略过 ' + st.skippedProbability + ' 次 / 首戳回戳 ' + (st.pokeBacked || 0) + ' 次',
+          '📊 群聊防狂戳统计：共判定 ' + st.totalGroupPokes + ' 次群戳唤醒 | 已拦截 ' + st.skipped + ' 次（拦截率 ' + rate + '）| 放行 ' + st.allowed + ' 次',
+          '• 拦截明细：个人冷却 ' + st.skippedUserCooldown + ' 次 / 全群冷却 ' + st.skippedGroupCooldown + ' 次 / 概率略过 ' + st.skippedProbability + ' 次 / 请求回戳 ' + (st.pokeBacked || 0) + ' 次',
           '• 冷却触发：个人冷却 ' + st.triggeredUserCooldown + ' 次（吐槽 ' + st.announcedUserCooldown + ' 次） / 全群冷却 ' + st.triggeredGroupCooldown + ' 次（吐槽 ' + st.announcedGroupCooldown + ' 次）',
           '• 豁免直通：主人自动豁免 ' + st.exemptedOwner + ' 次 / 名单豁免 ' + st.exemptedName + ' 次 / 本人未读 ' + st.allowedWithUnread + ' 次',
         ];
+        if (snap.persistenceError) lines.push(snap.persistenceError);
+        if (snap.presetError) lines.push(snap.presetError);
         if (snap.activeGroups.length > 0) {
           lines.push('', '🔥 当前活跃群氛围：');
           for (const g of snap.activeGroups.slice(0, 8)) {
@@ -2248,7 +2144,7 @@ export default {
         if (snap.recentLogs.length > 0) {
           lines.push('', '🕒 最近记录（最多 12 条）：');
           for (const item of snap.recentLogs.slice(0, 12)) {
-            const badge = item.verdict === 'skip' ? '🚫 拦截' : (item.verdict === 'announce' ? '💬 吐槽' : (item.verdict === 'pokeback' ? '👉 回戳' : '✅ 放行'));
+            const badge = item.verdict === 'skip' ? '🚫 拦截' : (item.verdict === 'announce' ? '💬 吐槽' : (item.verdict === 'pokeback' ? '👉 请求回戳' : '✅ 放行'));
             lines.push('[' + formatTime(item.ts) + '] ' + badge + ' | ' + item.sessionKey + ' | ' + (item.actor || '未知') + ' | ' + item.reason);
           }
         }
@@ -2256,10 +2152,11 @@ export default {
       },
     },
     resetStats: {
-      label: '清空冷却与统计',
-      description: '重置所有群聊/成员的滑动窗口、冷却计时器及拦截统计',
+      label: '重置所有群的冷却与统计',
+      description: '清空所有群的滑动窗口、冷却、请求回戳与吐槽间隔、日志及统计，保留参数和预设。',
+      hidden: true, // 只通过内嵌面板的二次确认入口执行。
       run: async () => {
-        resetInternalState({ persist: true });
+        if (!resetInternalState({ persist: true })) throw new Error(persistenceError);
         return { message: '已清空所有群聊戳一戳滑动窗口、冷却状态与统计' };
       },
     },
